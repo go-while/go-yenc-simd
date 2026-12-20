@@ -155,3 +155,140 @@ func TestLongLineMemory(t *testing.T) {
 		})
 	}
 }
+
+// TestBareLFDotNotTerminator checks NNTP closing-dot framing against bare LF:
+// under RFC 3977 a multi-line response ends only on CRLF "." CRLF (or "." CRLF
+// right after the status line), never on ".\n" or on ".\r\n" after a bare LF.
+// Reader must not stop early and leave the rest of the article on a reused
+// connection, and must still recognize ".\r\n" after a long line whose CR and
+// LF straddle a bufio.Reader chunk boundary.
+func TestBareLFDotNotTerminator(t *testing.T) {
+	data := randomData(15, 2000)
+	good := singlePart(data, "x.bin")
+	noDot := strings.TrimSuffix(good, ".\r\n")
+	badBegin := strings.Replace(noDot, "size=2000 ", "size=x ", 1)
+	if badBegin == noDot {
+		t.Fatal("test setup: =ybegin size not found")
+	}
+	iy := strings.Index(good, "=yend")
+	yendEnd := iy + strings.Index(good[iy:], "\r\n")
+	bareLFYend := good[:yendEnd] + "\n"
+
+	for _, c := range []struct {
+		name    string
+		article string
+		want    error // nil: decodes to data
+		checkD  bool  // also check Decode (error and decoded bytes match Reader)
+	}{
+		{
+			name:    `".\n" before =ybegin`,
+			article: ".\n" + good,
+			checkD:  true,
+		},
+		{
+			name:    `"x\n.\r\n" before =ybegin`,
+			article: "x\n.\r\n" + good,
+			checkD:  true,
+		},
+		{
+			name:    `".\n" after =yend`,
+			article: noDot + ".\n222 fake\r\n.\r\n",
+		},
+		{
+			name:    `"x\n.\r\n" after =yend`,
+			article: noDot + "x\n.\r\n222 fake\r\n.\r\n",
+		},
+		{
+			name:    `".\n" in body after bad =ybegin`,
+			article: badBegin + ".\n222 fake\r\n.\r\n",
+			want:    ErrHeader,
+		},
+		{
+			name:    `"x\n.\r\n" in body after bad =ybegin`,
+			article: badBegin + "x\n.\r\n222 fake\r\n.\r\n",
+			want:    ErrHeader,
+		},
+		{
+			name:    `".\n" where =ypart is expected`,
+			article: "=ybegin part=1 total=2 line=128 size=5 name=a.bin\r\n.\n222 fake\r\n.\r\n",
+			want:    ErrHeader,
+			checkD:  true,
+		},
+		{
+			name:    `bare LF =ybegin followed by ".\r\n" (single-part)`,
+			article: "=ybegin line=128 size=5 name=a.bin\n.\r\n222 fake\r\n.\r\n",
+			want:    ErrTruncated,
+			checkD:  true,
+		},
+		{
+			name:    `bare LF =ybegin followed by ".\r\n" (multi-part)`,
+			article: "=ybegin part=1 total=2 line=128 size=5 name=a.bin\n.\r\n222 fake\r\n.\r\n",
+			want:    ErrHeader,
+			checkD:  true,
+		},
+		{
+			name:    `bare LF =yend followed by ".\r\n"`,
+			article: bareLFYend + ".\r\n222 fake\r\n.\r\n",
+		},
+		{
+			// 15 'a's + "\r\n" = 17 bytes: with a 16-byte bufio.Reader, '\r' is
+			// the last byte of chunk 1 and '\n' is the sole byte of chunk 2.
+			name:    `CR/LF split across 16-byte buffer before "." (no =ybegin)`,
+			article: strings.Repeat("a", 15) + "\r\n.\r\n",
+			want:    ErrNoYbegin,
+			checkD:  true,
+		},
+		{
+			name:    `CR/LF split across 16-byte buffer after =yend before "."`,
+			article: noDot + strings.Repeat("a", 15) + "\r\n.\r\n",
+		},
+		{
+			// 16 'a's + "\n" = 17 bytes: chunk 1 ends in 'a', chunk 2 is "\n" (bare LF).
+			name:    `long bare-LF line across 16-byte buffer before ".\r\n" after =yend`,
+			article: noDot + strings.Repeat("a", 16) + "\n.\r\n222 fake\r\n.\r\n",
+		},
+		{
+			name:    `long bare-LF line across 16-byte buffer before ".\r\n" before =ybegin`,
+			article: strings.Repeat("a", 16) + "\n.\r\n" + good,
+			checkD:  true,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			checkErr := func(how string, got []byte, err error) {
+				t.Helper()
+				switch {
+				case c.want == nil && (err != nil || !bytes.Equal(got, data)):
+					t.Fatalf("%s: err=%v, %d bytes (want %d)", how, err, len(got), len(data))
+				case c.want != nil && !errors.Is(err, c.want):
+					t.Fatalf("%s: err=%v, want %v", how, err, c.want)
+				}
+			}
+			var wantPartial []byte
+			if c.checkD {
+				got, _, err := Decode([]byte(c.article))
+				checkErr("Decode", got, err)
+				wantPartial = got
+			}
+			for _, conn := range []struct {
+				how string
+				br  *bufio.Reader
+			}{
+				{"4KiB", bufio.NewReaderSize(strings.NewReader(c.article+"223 next response\r\n"), 4<<10)},
+				{"16B bytewise", bufio.NewReaderSize(iotest.OneByteReader(strings.NewReader(c.article+"223 next response\r\n")), 16)},
+			} {
+				d := NewReader(conn.br)
+				got, err := io.ReadAll(d)
+				checkErr("Reader "+conn.how, got, err)
+				if c.checkD && !bytes.Equal(got, wantPartial) {
+					t.Fatalf("Reader %s vs Decode: got %q, Decode got %q", conn.how, got, wantPartial)
+				}
+				if !d.AtEnd() {
+					t.Fatalf("Reader %s: AtEnd() = false after err %v", conn.how, err)
+				}
+				if rest, _ := io.ReadAll(conn.br); string(rest) != "223 next response\r\n" {
+					t.Fatalf("Reader %s: left on the connection: %q", conn.how, rest)
+				}
+			}
+		})
+	}
+}

@@ -72,6 +72,7 @@ type Reader struct {
 	atEnd     bool // read through the closing "." line or to the end of the input
 	inData    bool // in the yEnc data, between the header lines and =yend
 	truncated bool // the article ended inside the data
+	prevCRLF  bool // previous line ended in CR LF (true at article start, after the status line)
 	state     State
 	crc       uint32 // CRC32 of the decoded bytes so far
 	n         int64  // decoded bytes so far
@@ -110,7 +111,7 @@ func NewReader(r io.Reader) *Reader {
 	if !ok {
 		br = bufio.NewReaderSize(r, readerBufSize)
 	}
-	return &Reader{r: br, state: StateCRLF}
+	return &Reader{r: br, state: StateCRLF, prevCRLF: true}
 }
 
 // Meta returns what the yEnc lines said so far (see Meta).
@@ -198,12 +199,12 @@ func (d *Reader) step(p []byte) (int, error) {
 // readHeader skips lines up to "=ybegin", parses it and an "=ypart" line.
 func (d *Reader) readHeader() error {
 	for {
-		line, lf, long, err := d.readLine(true)
+		line, lf, dot, long, err := d.readLine(true)
 		if err != nil {
 			return d.eof(err)
 		}
 		if !bytes.HasPrefix(line, []byte("=ybegin ")) {
-			if bytes.Equal(line, []byte(".")) {
+			if dot {
 				d.atEnd = true
 				return ErrNoYbegin
 			}
@@ -220,11 +221,11 @@ func (d *Reader) readHeader() error {
 			return d.drain(err)
 		}
 		if d.meta.Part > 0 {
-			part, lf, long, err := d.readLine(false)
+			part, lf, dot, long, err := d.readLine(false)
 			if err != nil && err != io.EOF {
 				return err
 			}
-			if err == io.EOF || !lf || bytes.Equal(part, []byte(".")) {
+			if err == io.EOF || !lf || dot {
 				d.atEnd = true
 				return ErrTruncated // =ybegin seen: the article was cut short
 			}
@@ -234,6 +235,11 @@ func (d *Reader) readHeader() error {
 			if err := d.meta.parsePart(part); err != nil {
 				return d.drain(err)
 			}
+		}
+		if !d.prevCRLF {
+			// =ybegin / =ypart ended in a bare LF, not CR LF: a "." line
+			// right after it is not "\r\n.\r\n"
+			d.state = StateNone
 		}
 		d.started, d.inData = true, true
 		return nil
@@ -246,7 +252,7 @@ func (d *Reader) finish() error {
 	if d.truncated {
 		return ErrTruncated
 	}
-	rest, lf, long, err := d.readLine(false) // after "=y": "end size=... pcrc32=..."
+	rest, lf, _, long, err := d.readLine(false) // after "=y": "end size=... pcrc32=..."
 	if err != nil {
 		return d.eof(err)
 	}
@@ -301,64 +307,95 @@ func (d *Reader) drain(err error) error {
 	}
 }
 
-// skipLine reads past the next line and reports whether it was the "." line.
-// A line longer than the bufio.Reader's buffer is read a buffer at a time and
-// dropped, not collected: a broken or hostile article can't make drain hold
-// it. At the end of the input it returns io.EOF (a last line without LF
-// included; drain ends there either way).
+// skipLine reads past the next line and reports whether it was the "." line
+// (CR LF "." CR LF, or "." CR LF at the start of the article). A line longer
+// than the bufio.Reader's buffer is read a buffer at a time and dropped, not
+// collected: a broken or hostile article can't make drain hold it. At the end
+// of the input it returns io.EOF (a last line without LF included; drain ends
+// there either way).
 func (d *Reader) skipLine() (dot bool, err error) {
+	wasCRLF := d.prevCRLF
 	line, err := d.r.ReadSlice('\n')
 	if err == bufio.ErrBufferFull {
+		var prev byte
 		for err == bufio.ErrBufferFull {
-			_, err = d.r.ReadSlice('\n')
+			if len(line) > 0 {
+				prev = line[len(line)-1]
+			}
+			line, err = d.r.ReadSlice('\n')
 		}
+		d.prevCRLF = err == nil && endsCRLF(line, prev)
 		return false, err // nil after a long line, io.EOF or a read error
 	}
 	if err != nil {
+		d.prevCRLF = false
 		return false, err
 	}
-	return bytes.Equal(trimEOL(line), []byte(".")), nil
+	crlf := endsCRLF(line, 0)
+	d.prevCRLF = crlf
+	return wasCRLF && crlf && bytes.Equal(line, []byte(".\r\n")), nil
 }
 
 // readLine reads the next line and returns it without its line end; lf is
-// false for a last line that the end of the input cut off, and err is
+// false for a last line that the end of the input cut off, dot reports whether
+// the line was the NNTP closing "." line (".\r\n" after CR LF), and err is
 // io.EOF only when nothing was left. A line longer than the bufio.Reader's
 // buffer is collected only up to maxControlLine bytes, and with header set
 // (the lines before =ybegin) only if it starts with "=ybegin ": the rest is
 // read and dropped, and long is true (for a dropped line, line is nil).
-func (d *Reader) readLine(header bool) (line []byte, lf, long bool, err error) {
+func (d *Reader) readLine(header bool) (line []byte, lf, dot, long bool, err error) {
+	wasCRLF := d.prevCRLF
 	line, err = d.r.ReadSlice('\n')
 	if err == bufio.ErrBufferFull {
 		// the buffer holds 16 bytes or more: enough to see "=ybegin "
 		keep := !header || bytes.HasPrefix(line, []byte("=ybegin "))
-		if d.long == nil { // once, at its full size
-			d.long = make([]byte, 0, maxControlLine+3)
-		}
-		d.long = d.long[:0]
 		if keep { // up to maxControlLine+3 bytes: one more than a line may have
-			d.long = append(d.long, line[:min(len(line), maxControlLine+3)]...)
+			if d.long == nil { // once, at its full size
+				d.long = make([]byte, 0, maxControlLine+3)
+			}
+			d.long = append(d.long[:0], line[:min(len(line), maxControlLine+3)]...)
 		}
+		var prev byte
 		for err == bufio.ErrBufferFull {
+			if len(line) > 0 {
+				prev = line[len(line)-1]
+			}
 			line, err = d.r.ReadSlice('\n')
 			if keep && len(d.long) <= maxControlLine+2 { // +2: room for CR LF
 				d.long = append(d.long, line[:min(len(line), maxControlLine+3-len(d.long))]...)
 			}
 		}
+		d.prevCRLF = err == nil && endsCRLF(line, prev)
 		if !keep {
 			line = nil
 		} else {
 			line = d.long
 		}
 		long = !keep || len(d.long) > maxControlLine+2
+	} else if err == nil {
+		crlf := endsCRLF(line, 0)
+		d.prevCRLF = crlf
+		dot = wasCRLF && crlf && bytes.Equal(line, []byte(".\r\n"))
+	} else {
+		d.prevCRLF = false
 	}
 	if err != nil && (err != io.EOF || len(line) == 0 && !long) {
-		return nil, false, false, err
+		return nil, false, false, false, err
 	}
 	if err == io.EOF { // a last line without LF
-		return line, false, long, nil
+		return line, false, false, long, nil
 	}
 	line = trimEOL(line)
-	return line, true, long || len(line) > maxControlLine, nil
+	return line, true, dot, long || len(line) > maxControlLine, nil
+}
+
+// endsCRLF reports whether a line read through '\n' ended in CR LF. prev is
+// the last byte of the preceding ErrBufferFull chunk (or 0 if there was none).
+func endsCRLF(line []byte, prev byte) bool {
+	if len(line) >= 2 {
+		return line[len(line)-2] == '\r' && line[len(line)-1] == '\n'
+	}
+	return len(line) == 1 && line[0] == '\n' && prev == '\r'
 }
 
 // trimEOL removes one line end: LF, or CR LF.
@@ -373,14 +410,15 @@ func errLong(what string) error {
 }
 
 // cutLine is readLine on a slice: the first line of b without its line end,
-// what follows it, and whether it ended in LF (false: the last line of b,
-// cut off, returned as it is).
-func cutLine(b []byte) (line, rest []byte, lf bool) {
+// what follows it, whether it ended in LF (false: the last line of b, cut off,
+// returned as it is), and whether that line end was CR LF.
+func cutLine(b []byte) (line, rest []byte, lf, crlf bool) {
 	i := bytes.IndexByte(b, '\n')
 	if i < 0 {
-		return b, nil, false
+		return b, nil, false, false
 	}
-	return trimEOL(b[:i+1]), b[i+1:], true
+	raw := b[:i+1]
+	return trimEOL(raw), b[i+1:], true, endsCRLF(raw, 0)
 }
 
 // parseBegin reads an =ybegin line. name= comes last and runs to the end of
@@ -534,14 +572,17 @@ func truncate(b []byte) []byte {
 func Decode(article []byte) ([]byte, Meta, error) {
 	var m Meta
 	rest := article
+	prevCRLF := true
 	for {
 		if len(rest) == 0 {
 			return []byte{}, m, ErrNoYbegin
 		}
-		line, more, lf := cutLine(rest)
+		line, more, lf, crlf := cutLine(rest)
+		dot := prevCRLF && crlf && bytes.Equal(line, []byte("."))
+		prevCRLF = crlf
 		rest = more
 		if !bytes.HasPrefix(line, []byte("=ybegin ")) {
-			if bytes.Equal(line, []byte(".")) {
+			if dot {
 				return []byte{}, m, ErrNoYbegin
 			}
 			continue
@@ -556,8 +597,10 @@ func Decode(article []byte) ([]byte, Meta, error) {
 			return []byte{}, m, err
 		}
 		if m.Part > 0 {
-			part, more, lf := cutLine(rest)
-			if !lf || bytes.Equal(part, []byte(".")) {
+			part, more, lf, crlf := cutLine(rest)
+			dot := prevCRLF && crlf && bytes.Equal(part, []byte("."))
+			prevCRLF = crlf
+			if !lf || dot {
 				return []byte{}, m, ErrTruncated // =ybegin seen: the article was cut short
 			}
 			rest = more
@@ -572,12 +615,15 @@ func Decode(article []byte) ([]byte, Meta, error) {
 	}
 	data := make([]byte, len(rest))
 	st := StateCRLF
+	if !prevCRLF {
+		st = StateNone
+	}
 	nd, ns, end, _ := DecodeIncremental(data, rest, &st) // len(dst) == len(src): no error
 	data = data[:nd]
 	if end != EndControl { // "\r\n.\r\n", or the article ends, before =yend
 		return data, m, ErrTruncated
 	}
-	line, _, lf := cutLine(rest[ns:]) // after "=y": "end size=... pcrc32=..."
+	line, _, lf, _ := cutLine(rest[ns:]) // after "=y": "end size=... pcrc32=..."
 	if !lf {
 		return data, m, ErrTruncated
 	}
