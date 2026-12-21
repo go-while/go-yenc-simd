@@ -96,7 +96,7 @@ const readerBufSize = 64 << 10
 // that splits what is buffered into more decoder calls: a call costs about
 // as much as copying 4-8 KiB (measured with AVX2 and AVX-512), so smaller
 // pieces are cheaper to copy out of one big decode.
-const directMin = 8 << 10
+const directMin = 4 << 10
 
 // NewReader returns a Reader that decodes one article from r. If r is a
 // *bufio.Reader it is used directly (net/textproto's Reader.R is one), so no
@@ -129,7 +129,7 @@ func (d *Reader) Meta() Meta { return d.meta }
 func (d *Reader) AtEnd() bool { return d.atEnd }
 
 // Read implements io.Reader. When p can take all that is buffered, or holds
-// 8 KiB or more, it decodes straight into p, so io.Copy (32 KiB pieces) and
+// 4 KiB or more, it decodes straight into p, so io.Copy (32 KiB pieces) and
 // io.ReadAll (once its buffer has grown) get the data without a copy. Read may
 // use p[n:] as scratch space, as io.Reader allows: bytes of p past n are not
 // preserved.
@@ -576,8 +576,8 @@ func Decode(article []byte) ([]byte, Meta, error) {
 }
 
 // DecodeInto is like Decode, but reuses dst for the decoded data. It ignores
-// len(dst) and starts at the beginning of dst. If cap(dst) is smaller than the
-// encoded article after its headers, DecodeInto allocates a new buffer.
+// len(dst) and starts at the beginning of dst. A nonempty payload fits
+// without a new output buffer whenever cap(dst) covers its decoded size.
 //
 // The backing storage of dst must not overlap article. DecodeInto may write
 // anywhere within cap(dst), even on error. Use the returned slice, and finish
@@ -626,16 +626,11 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 		}
 		break
 	}
-	if cap(dst) < len(rest) {
-		dst = make([]byte, len(rest))
-	}
-	data := dst[:len(rest)]
 	st := StateCRLF
 	if !prevCRLF {
 		st = StateNone
 	}
-	nd, ns, end, _ := DecodeIncremental(data, rest, &st) // len(dst) == len(src): no error
-	data = data[:nd]
+	data, ns, end := decodeBody(dst, rest, st)
 	if end != EndControl { // "\r\n.\r\n", or the article ends, before =yend
 		return data, m, ErrTruncated
 	}
@@ -654,5 +649,41 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 	if m.HasCRC {
 		crc = crc32.ChecksumIEEE(data)
 	}
-	return data, m, m.check(int64(nd), crc, endSize)
+	return data, m, m.check(int64(len(data)), crc, endSize)
+}
+
+// decodeBody gives each call at most as many source bytes as fit in out.
+// Removing escapes and line breaks leaves space for another call, even
+// when only the decoded payload fits in dst.
+func decodeBody(dst, src []byte, st State) ([]byte, int, End) {
+	if cap(dst) == 0 {
+		dst = make([]byte, len(src))
+	}
+	dst = dst[:cap(dst)]
+	p, i := 0, 0
+	var tail [64]byte
+	for i < len(src) {
+		out := dst[p:]
+		// At an exact fit we still have to consume the line break and
+		// "=y". Only grow when more payload actually arrives.
+		if len(out) == 0 {
+			out = tail[:]
+		}
+		chunk := src[i : i+min(len(out), len(src)-i)]
+		n, used, end, _ := DecodeIncremental(out, chunk, &st)
+		if n > len(dst)-p {
+			// One allocation suffices. Bound it by the remaining input,
+			// independent of any sizes claimed in the article.
+			grown := make([]byte, p+(len(src)-i))
+			copy(grown, dst)
+			copy(grown[p:], tail[:n])
+			dst = grown
+		}
+		p += n
+		i += used
+		if end != EndNone {
+			return dst[:p], i, end
+		}
+	}
+	return dst[:p], i, EndNone
 }

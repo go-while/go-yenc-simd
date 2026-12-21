@@ -29,14 +29,14 @@ func TestDecodeInto(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			article := []byte(tc.article)
 			_, wantMeta, _ := Decode(article)
-			for _, n := range []int{0, 1, len(article)} {
+			for _, n := range []int{0, 1, max(0, len(tc.want)-1), len(tc.want), len(article)} {
 				storage := bytes.Repeat([]byte{0xa5}, n+16)
 				dst := storage[: n/2 : n]
 				got, m, err := DecodeInto(dst, article)
 				if !errors.Is(err, tc.err) || m != wantMeta || !bytes.Equal(got, tc.want) {
 					t.Fatalf("cap %d: got %d bytes, %+v, %v", n, len(got), m, err)
 				}
-				if n == len(article) && len(got) > 0 && &got[0] != &storage[0] {
+				if n >= len(got) && len(got) > 0 && &got[0] != &storage[0] {
 					t.Fatal("destination replaced")
 				}
 				if !bytes.Equal(storage[n:], bytes.Repeat([]byte{0xa5}, 16)) || string(article) != tc.article {
@@ -76,4 +76,42 @@ func BenchmarkDecodeInto(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestDecodeIntoBoundaries(t *testing.T) {
+	for _, kernel := range kernels() {
+		t.Run(kernel, func(t *testing.T) {
+			withKernel(kernel, func() {
+				raw := bytes.Repeat([]byte{4, 214, 224, 227, 19, 0, 1, 2}, 40)
+				article := []byte(singlePart(raw, "escaped.bin"))
+				for n := 1; n <= len(article); n++ {
+					dst := make([]byte, n)
+					got, _, err := DecodeInto(dst[:0], article)
+					if err != nil || !bytes.Equal(got, raw) || (n >= len(raw) && &got[0] != &dst[0]) {
+						t.Fatalf("capacity %d: %v, got %d bytes", n, err, len(got))
+					}
+				}
+			})
+		})
+	}
+}
+
+// Compare short output chunks to the single-call Decode path, including
+// malformed inputs and partial data on error.
+func FuzzDecodeInto(f *testing.F) {
+	f.Add([]byte(singlePart([]byte("hello"), "test.bin")), uint16(5))
+	f.Add([]byte(multiPart(randomData(99, 2048), 1, 2, 1, 1024)), uint16(1024))
+	f.Add([]byte("=ybegin size=1 name=a\r\nQ\r\n.\r\n"), uint16(1))
+	f.Fuzz(func(t *testing.T, article []byte, capacity uint16) {
+		want, wm, we := Decode(article)
+		n := min(int(capacity), len(article))
+		dst := make([]byte, n)
+		got, gm, ge := DecodeInto(dst[:0], article)
+		if !bytes.Equal(got, want) || gm != wm || fmt.Sprint(ge) != fmt.Sprint(we) {
+			t.Fatalf("cap %d: got %d bytes, %+v, %v; want %d bytes, %+v, %v", n, len(got), gm, ge, len(want), wm, we)
+		}
+		if len(got) > 0 && len(got) <= n && &got[0] != &dst[0] {
+			t.Fatal("unnecessary growth")
+		}
+	})
 }
