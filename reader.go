@@ -65,7 +65,7 @@ type Meta struct {
 // error above, if any, so errors.Is finds both).
 type Reader struct {
 	r        *bufio.Reader
-	lastName string // previous article's immutable filename
+	lastName string // most recent nonempty filename, kept across Reset
 	meta     Meta
 	err      error // sticky: returned once out is drained
 
@@ -137,7 +137,7 @@ func (d *Reader) Reset(r io.Reader) {
 	}
 	*d = Reader{
 		r: br, owned: !external, state: StateCRLF, prevCRLF: true,
-		dst: d.dst, long: d.long[:0], lastName: d.meta.Name,
+		dst: d.dst, long: d.long[:0], lastName: d.lastName,
 	}
 }
 
@@ -247,10 +247,11 @@ func (d *Reader) readHeader() error {
 		if long {
 			return d.drain(errLong("=ybegin"))
 		}
-		err = d.meta.parseBegin(line, d.lastName)
-		d.lastName = ""
-		if err != nil {
+		if err := d.meta.parseBegin(line, d.lastName); err != nil {
 			return d.drain(err)
+		}
+		if d.meta.Name != "" {
+			d.lastName = d.meta.Name
 		}
 		if d.meta.Part > 0 {
 			part, lf, dot, long, err := d.readLine(false)

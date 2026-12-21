@@ -64,3 +64,24 @@ func TestReaderScratch(t *testing.T) {
 		}
 	}
 }
+
+func TestReaderResetNameGap(t *testing.T) {
+	named := singlePart([]byte("next"), "part.bin")
+	unnamed := strings.Replace(named, " name=part.bin", "", 1)
+	br := bufio.NewReaderSize(strings.NewReader(named+".\r\n"+unnamed+named), 128)
+	var d Reader
+	for i, want := range []string{"part.bin", "", "", "part.bin"} {
+		d.Reset(br)
+		if i > 0 && d.lastName != "part.bin" {
+			t.Fatalf("article %d: lost cached filename", i)
+		}
+		_, err := io.ReadAll(&d)
+		var wantErr error
+		if i == 1 {
+			wantErr = ErrNoYbegin
+		}
+		if err != wantErr || d.Meta().Name != want {
+			t.Fatalf("article %d: name %q, cached %q, error %v", i, d.Meta().Name, d.lastName, err)
+		}
+	}
+}
