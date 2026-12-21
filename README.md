@@ -30,18 +30,20 @@ CRC32 against the `=yend` line.
 ## Stream from an NNTP connection
 
 Send `BODY <message-id>`, read the `222` status line, then hand the
-connection's buffered reader to `NewReader`:
+connection's buffered reader to `NewReader`. In a function per article:
 
 ```go
-tp := textproto.NewConn(conn)
-id, _ := tp.Cmd("BODY %s", msgid)
-tp.StartResponse(id)
-if _, _, err := tp.ReadCodeLine(222); err != nil {
+id, err := tp.Cmd("BODY %s", msgid) // tp := textproto.NewConn(conn), kept per connection
+if err != nil {
 	return err
 }
+tp.StartResponse(id)
+defer tp.EndResponse(id) // also on errors: else the next request on tp waits forever
+if _, _, err := tp.ReadCodeLine(222); err != nil {
+	return err // such as 430 (no such article)
+}
 d := yencsimd.NewReader(tp.R)   // tp.R, NOT tp.DotReader()
-_, err := io.Copy(file, d)      // io.EOF -> nil: size and CRC were checked
-tp.EndResponse(id)
+_, err = io.Copy(file, d)       // io.EOF -> nil: size and CRC were checked
 meta := d.Meta()                // Name, Size, Part, Total, Begin, End, CRC32
 ```
 

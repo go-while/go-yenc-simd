@@ -100,7 +100,9 @@ const directMin = 8 << 10
 
 // NewReader returns a Reader that decodes one article from r. If r is a
 // *bufio.Reader it is used directly (net/textproto's Reader.R is one), so no
-// bytes of the next response are read ahead and lost.
+// bytes of the next response are read ahead and lost. Any other r gets a
+// bufio.Reader of its own, which may read past the article: then r is good
+// for this one article only.
 //
 // Each step decodes what the bufio.Reader has buffered, so its buffer size
 // sets how much work a step does and how often the connection is read: for

@@ -117,12 +117,14 @@ func Measure(o Options) ([]Result, error) {
 	return results, nil
 }
 
-// Run measures and prints a table: inputs as rows, kernels as columns.
+// Run measures and prints a table: inputs as rows, kernels as columns. It
+// writes the table to w in one Write and returns its error.
 func Run(w io.Writer, o Options) error {
 	results, err := Measure(o)
 	if err != nil {
 		return err
 	}
+	var out bytes.Buffer
 	size := o.Size
 	if size <= 0 {
 		size = 750_000
@@ -140,24 +142,25 @@ func Run(w io.Writer, o Options) error {
 	if cpu != "" {
 		cpu = ", " + cpu
 	}
-	fmt.Fprintf(w, "go-yenc-simd: %s %s/%s%s; decoding uses %s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH, cpu, yencsimd.Kernel())
-	fmt.Fprintf(w, "%-30s", fmt.Sprintf("%d KB article, MB/s", size/1000))
+	fmt.Fprintf(&out, "go-yenc-simd: %s %s/%s%s; decoding uses %s\n", runtime.Version(), runtime.GOOS, runtime.GOARCH, cpu, yencsimd.Kernel())
+	fmt.Fprintf(&out, "%-30s", fmt.Sprintf("%d KB article, MB/s", size/1000))
 	for _, k := range kernels {
-		fmt.Fprintf(w, " %12s", k)
+		fmt.Fprintf(&out, " %12s", k)
 	}
-	fmt.Fprintln(w)
+	fmt.Fprintln(&out)
 	for _, in := range Inputs {
 		label := "DecodeIncremental " + in
 		if in == "article" {
 			label = "Decode (article, CRC32)"
 		}
-		fmt.Fprintf(w, "%-30s", label)
+		fmt.Fprintf(&out, "%-30s", label)
 		for _, k := range kernels {
-			fmt.Fprintf(w, " %12.0f", mbps[k][in])
+			fmt.Fprintf(&out, " %12.0f", mbps[k][in])
 		}
-		fmt.Fprintln(w)
+		fmt.Fprintln(&out)
 	}
-	return nil
+	_, err = w.Write(out.Bytes())
+	return err
 }
 
 // article yEnc-encodes size bytes from gen (seeded) with 128-byte lines, the

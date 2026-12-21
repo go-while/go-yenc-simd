@@ -2,6 +2,7 @@ package yencbench
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -54,4 +55,14 @@ func TestMeasure(t *testing.T) {
 	if s := out.String(); !strings.Contains(s, "decoding uses "+last) || !strings.Contains(s, "Decode (article, CRC32)") {
 		t.Fatalf("Run printed:\n%s", s)
 	}
+	if err := Run(failWriter{}, Options{Time: time.Millisecond, Size: 10_000, Kernels: []string{last}}); !errors.Is(err, errWrite) {
+		t.Fatalf("Run to a failing writer: err %v, want %v", err, errWrite)
+	}
 }
+
+var errWrite = errors.New("write failed")
+
+// failWriter fails every write, as a full disk or a closed pipe does.
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errWrite }
