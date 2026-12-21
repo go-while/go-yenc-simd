@@ -100,7 +100,7 @@ func TestDecodeIntoBoundaries(t *testing.T) {
 // malformed inputs and partial data on error.
 func FuzzDecodeInto(f *testing.F) {
 	f.Add([]byte(singlePart([]byte("hello"), "test.bin")), uint16(5))
-	f.Add([]byte(multiPart(randomData(99, 2048), 1, 2, 1, 1024)), uint16(1024))
+	f.Add([]byte(multiPart(randomData(99, 80), 1, 2, 1, 40)), uint16(40))
 	f.Add([]byte("=ybegin size=1 name=a\r\nQ\r\n.\r\n"), uint16(1))
 	f.Fuzz(func(t *testing.T, article []byte, capacity uint16) {
 		want, wm, we := Decode(article)
@@ -110,8 +110,31 @@ func FuzzDecodeInto(f *testing.F) {
 		if !bytes.Equal(got, want) || gm != wm || fmt.Sprint(ge) != fmt.Sprint(we) {
 			t.Fatalf("cap %d: got %d bytes, %+v, %v; want %d bytes, %+v, %v", n, len(got), gm, ge, len(want), wm, we)
 		}
-		if len(got) > 0 && len(got) <= n && &got[0] != &dst[0] {
+		if ge == nil && len(got) > 0 && len(got) <= n && &got[0] != &dst[0] {
 			t.Fatal("unnecessary growth")
 		}
 	})
+}
+
+func TestDecodeIntoOverlap(t *testing.T) {
+	raw := randomData(628, 4096)
+	wire := []byte(singlePart(raw, "x"))
+	for _, offset := range []int{-71, 0, 1, 63, 128} {
+		b := make([]byte, len(wire)+256)
+		article := b[96 : 96+len(wire)]
+		copy(article, wire)
+		got, _, err := DecodeInto(b[96+offset:96+offset], article)
+		if err != nil || !bytes.Equal(got, raw) || !bytes.Equal(article, wire) {
+			t.Fatalf("offset %d: %v", offset, err)
+		}
+	}
+}
+
+func TestDecodeIntoUnderstatedSize(t *testing.T) {
+	raw := randomData(4, 4096)
+	article := bytes.Replace([]byte(singlePart(raw, "x")), []byte("size=4096"), []byte("size=32"), 1)
+	got, _, err := DecodeInto(make([]byte, 0, 32), article)
+	if !errors.Is(err, ErrSize) || !bytes.Equal(got, raw) {
+		t.Fatalf("got %d bytes and %v", len(got), err)
+	}
 }

@@ -57,6 +57,14 @@ const (
 	EndArticle            // "\r\n.\r\n" found: nSrc points after the '\n'
 )
 
+// overlaps checks whether two nonempty byte ranges intersect. A vector
+// store can write past the decoded prefix, including into unread input.
+func overlaps(a, b []byte) bool {
+	return len(a) != 0 && len(b) != 0 &&
+		uintptr(unsafe.Pointer(&a[0])) <= uintptr(unsafe.Pointer(&b[len(b)-1])) &&
+		uintptr(unsafe.Pointer(&b[0])) <= uintptr(unsafe.Pointer(&a[len(a)-1]))
+}
+
 // ErrDstTooSmall is returned when dst is shorter than src.
 var ErrDstTooSmall = errors.New("yencsimd: destination must be at least the length of source")
 

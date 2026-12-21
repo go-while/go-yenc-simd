@@ -29,8 +29,8 @@ CRC32 against the `=yend` line.
 
 To reuse storage, pass a separate buffer to `DecodeInto`. It starts writing at
 offset zero. Capacity for the decoded payload suffices, even when escapes and
-line breaks make the article larger. Finish using the
-returned data before reusing the buffer. The decoder may overwrite bytes
+line breaks make the article larger. Overlapping the input forces a separate
+allocation. Finish using the returned data before reusing the buffer. The decoder may overwrite bytes
 beyond the returned length, including on error.
 
 ```go
@@ -90,9 +90,15 @@ back as a read error, with `AtEnd` false.
 `io.Copy` writes the data before the size and the CRC at the end are checked:
 when it returns an error, throw away what it wrote.
 
+To reuse the decoder and its buffers, call `d.Reset(tp.R)` after finishing
+the previous article and reading the next successful status line. Reset
+leaves the supplied buffered reader's unread bytes in place. It does not
+drain a partially read article.
+
 Each step decodes what the `bufio.Reader` has buffered (never reading past
 the article), straight into the caller's buffer when that can take it or
-holds 4 KiB or more (`io.Copy`'s 32 KiB buffer does). So the buffer size sets how much
+holds 4 KiB or more. Smaller reads use at most 16 KiB of scratch for the
+body. The input buffer size affects how much
 work a step does and how often the connection is read: `textproto.NewConn`
 uses the 4 KiB default; `textproto.NewReader(bufio.NewReaderSize(conn,
 64<<10))` makes bigger steps and up to 16 times fewer reads.

@@ -64,10 +64,12 @@ type Meta struct {
 // also when it comes while reading on to the "." line (then joined with the
 // error above, if any, so errors.Is finds both).
 type Reader struct {
-	r    *bufio.Reader
-	meta Meta
-	err  error // sticky: returned once out is drained
+	r        *bufio.Reader
+	lastName string // previous article's immutable filename
+	meta     Meta
+	err      error // sticky: returned once out is drained
 
+	owned     bool // r was created here and can be reset
 	started   bool // the =ybegin (and =ypart) lines are read
 	atEnd     bool // read through the closing "." line or to the end of the input
 	inData    bool // in the yEnc data, between the header lines and =yend
@@ -98,6 +100,9 @@ const readerBufSize = 64 << 10
 // pieces are cheaper to copy out of one big decode.
 const directMin = 4 << 10
 
+// Bound the buffer retained for callers that read a few bytes at a time.
+const smallReadBuffer = 16 << 10
+
 // NewReader returns a Reader that decodes one article from r. If r is a
 // *bufio.Reader it is used directly (net/textproto's Reader.R is one), so no
 // bytes of the next response are read ahead and lost. Any other r gets a
@@ -109,11 +114,31 @@ const directMin = 4 << 10
 // an NNTP connection give textproto a bufio.NewReaderSize(conn, 64<<10)
 // rather than the 4 KiB default; Reader never reads past the article.
 func NewReader(r io.Reader) *Reader {
-	br, ok := r.(*bufio.Reader)
-	if !ok {
-		br = bufio.NewReaderSize(r, readerBufSize)
+	d := new(Reader)
+	d.Reset(r)
+	return d
+}
+
+// Reset discards the current article and makes d read a new one as in
+// NewReader. It reuses internal buffers. The zero value is ready to Reset.
+//
+// Reset does not drain the previous article. On a shared NNTP connection,
+// finish reading it and consume the next status line before passing the
+// same *bufio.Reader again. Any bytes it buffered are preserved.
+func (d *Reader) Reset(r io.Reader) {
+	br, external := r.(*bufio.Reader)
+	if !external {
+		if d.owned {
+			br = d.r
+			br.Reset(r)
+		} else {
+			br = bufio.NewReaderSize(r, readerBufSize)
+		}
 	}
-	return &Reader{r: br, state: StateCRLF, prevCRLF: true}
+	*d = Reader{
+		r: br, owned: !external, state: StateCRLF, prevCRLF: true,
+		dst: d.dst, long: d.long[:0], lastName: d.meta.Name,
+	}
 }
 
 // Meta returns what the yEnc lines said so far (see Meta).
@@ -173,9 +198,12 @@ func (d *Reader) step(p []byte) (int, error) {
 		src = src[:min(len(src), len(p))]
 		dst = p[:len(src)]
 	} else {
-		if cap(d.dst) < len(src) {
-			d.dst = make([]byte, len(src))
+		// The first window may be shorter because of the headers.
+		// Size scratch for refills too, bounded even for a huge reader.
+		if want := min(d.r.Size(), smallReadBuffer); len(d.dst) < want {
+			d.dst = make([]byte, want)
 		}
+		src = src[:min(len(src), len(d.dst))]
 		dst = d.dst[:len(src)]
 	}
 	nd, ns, end, err := DecodeIncremental(dst, src, &d.state)
@@ -219,7 +247,9 @@ func (d *Reader) readHeader() error {
 		if long {
 			return d.drain(errLong("=ybegin"))
 		}
-		if err := d.meta.parseBegin(line); err != nil {
+		err = d.meta.parseBegin(line, d.lastName)
+		d.lastName = ""
+		if err != nil {
 			return d.drain(err)
 		}
 		if d.meta.Part > 0 {
@@ -426,10 +456,15 @@ func cutLine(b []byte) (line, rest []byte, lf, crlf bool) {
 // parseBegin reads an =ybegin line. name= comes last and runs to the end of
 // the line (it may hold spaces and "part=" etc.), so the other keys are looked
 // up only before it.
-func (m *Meta) parseBegin(line []byte) error {
+func (m *Meta) parseBegin(line []byte, lastName string) error {
 	line = bytes.TrimRight(line, "\r") // CR CR LF line ends: no CR in name= or a value
 	if i := bytes.Index(line, []byte(" name=")); i >= 0 {
-		m.Name = string(line[i+len(" name="):])
+		name := line[i+len(" name="):]
+		if string(name) == lastName {
+			m.Name = lastName
+		} else {
+			m.Name = string(name)
+		}
 		line = line[:i]
 	}
 	size, ok := intField(line, "size", 63)
@@ -576,12 +611,12 @@ func Decode(article []byte) ([]byte, Meta, error) {
 }
 
 // DecodeInto is like Decode, but reuses dst for the decoded data. It ignores
-// len(dst) and starts at the beginning of dst. A nonempty payload fits
-// without a new output buffer whenever cap(dst) covers its decoded size.
+// len(dst) and starts writing at offset zero. For a valid nonempty article,
+// capacity for the decoded payload suffices. If dst[:cap(dst)] overlaps
+// article, DecodeInto uses a separate output buffer and leaves article intact.
 //
-// The backing storage of dst must not overlap article. DecodeInto may write
-// anywhere within cap(dst), even on error. Use the returned slice, and finish
-// using it before reusing its backing storage.
+// DecodeInto may overwrite any byte within cap(dst), even on error. Use the
+// returned slice and finish using it before reusing its backing storage.
 func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 	var m Meta
 	rest := article
@@ -606,7 +641,7 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 		if len(line) > maxControlLine {
 			return []byte{}, m, errLong("=ybegin")
 		}
-		if err := m.parseBegin(line); err != nil {
+		if err := m.parseBegin(line, ""); err != nil {
 			return []byte{}, m, err
 		}
 		if m.Part > 0 {
@@ -629,6 +664,12 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 	st := StateCRLF
 	if !prevCRLF {
 		st = StateNone
+	}
+	// A short buffer would require copying the prefix on growth. Use
+	// the declared range only as a hint to skip that copy. Allocation
+	// sizes always come from the input we actually have.
+	if m.End-m.Begin+1 > int64(cap(dst)) || overlaps(dst[:cap(dst)], article) {
+		dst = nil
 	}
 	data, ns, end := decodeBody(dst, rest, st)
 	if end != EndControl { // "\r\n.\r\n", or the article ends, before =yend
