@@ -338,7 +338,7 @@ func decodeVBMI2(dst, src []byte, state *State) (int, int, End) {
 	ones := archsimd.BroadcastUint8x64(0xff)
 	up1 := archsimd.LoadUint8x64Array(&shiftUp1)
 	var zero archsimd.Uint8x64
-	// At GOAMD64 v3 and above bits.OnesCount64 compiles to POPCNT,
+	// At GOAMD64 v2 and above bits.OnesCount64 compiles to POPCNT,
 	// avoiding the round trip through a vector register. On the v1
 	// baseline its fallback would introduce spills around the call.
 	var zero2 archsimd.Uint64x2

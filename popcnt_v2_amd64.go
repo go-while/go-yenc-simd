@@ -1,4 +1,4 @@
-//go:build goexperiment.simd && amd64.v3
+//go:build goexperiment.simd && amd64.v2
 
 package yencsimd
 
