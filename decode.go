@@ -4,7 +4,8 @@
 // Most programs need one of two functions:
 //
 //   - Decode(article) for an article in memory: it returns the data and its
-//     Meta (name, size, part) and checks size and CRC32.
+//     Meta (name, size, part) and checks size and CRC32. Use DecodeInto to
+//     reuse a destination buffer across articles.
 //   - NewReader(r) to stream an article from an NNTP connection: pass the
 //     connection's *bufio.Reader after the "222" status line (with
 //     net/textproto: tp.R, not tp.DotReader()).

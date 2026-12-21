@@ -27,6 +27,23 @@ fmt.Println(meta.Name, len(data))
 `ARTICLE` response works too), decodes the data, and checks the size and the
 CRC32 against the `=yend` line.
 
+To reuse storage, pass a separate buffer to `DecodeInto`. It starts writing at
+offset zero. A capacity of `len(article)` always suffices. Finish using the
+returned data before reusing the buffer. The decoder may overwrite bytes
+beyond the returned length, including on error.
+
+```go
+var buf []byte
+for _, article := range articles {
+	data, meta, err := yencsimd.DecodeInto(buf, article)
+	if err != nil {
+		return err
+	}
+	consume(meta, data)
+	buf = data[:0]
+}
+```
+
 ## Stream from an NNTP connection
 
 Send `BODY <message-id>`, read the `222` status line, then hand the

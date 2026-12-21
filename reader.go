@@ -10,7 +10,7 @@ import (
 	"strconv"
 )
 
-// Errors returned by Reader and Decode.
+// Errors returned by Reader, Decode and DecodeInto.
 var (
 	// ErrNoYbegin: the article ended before a "=ybegin" line.
 	ErrNoYbegin = errors.New("yencsimd: no =ybegin line")
@@ -572,6 +572,17 @@ func truncate(b []byte) []byte {
 // article after the header lines (the output is never longer), so the returned
 // slice has some spare capacity: about 3% for a typical post.
 func Decode(article []byte) ([]byte, Meta, error) {
+	return DecodeInto(nil, article)
+}
+
+// DecodeInto is like Decode, but reuses dst for the decoded data. It ignores
+// len(dst) and starts at the beginning of dst. If cap(dst) is smaller than the
+// encoded article after its headers, DecodeInto allocates a new buffer.
+//
+// The backing storage of dst must not overlap article. DecodeInto may write
+// anywhere within cap(dst), even on error. Use the returned slice, and finish
+// using it before reusing its backing storage.
+func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 	var m Meta
 	rest := article
 	prevCRLF := true
@@ -615,7 +626,10 @@ func Decode(article []byte) ([]byte, Meta, error) {
 		}
 		break
 	}
-	data := make([]byte, len(rest))
+	if cap(dst) < len(rest) {
+		dst = make([]byte, len(rest))
+	}
+	data := dst[:len(rest)]
 	st := StateCRLF
 	if !prevCRLF {
 		st = StateNone
