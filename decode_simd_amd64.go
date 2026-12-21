@@ -338,10 +338,9 @@ func decodeVBMI2(dst, src []byte, state *State) (int, int, End) {
 	ones := archsimd.BroadcastUint8x64(0xff)
 	up1 := archsimd.LoadUint8x64Array(&shiftUp1)
 	var zero archsimd.Uint8x64
-	// The number of bytes kept is a VPOPCNTQ in the vector unit: the mask is
-	// moved in and the count out. bits.OnesCount64 checks for POPCNT on
-	// every call (GOAMD64=v1) and its fallback call made the compiler spill
-	// around it; the count table costs 8 loads.
+	// At GOAMD64 v3 and above bits.OnesCount64 compiles to POPCNT,
+	// avoiding the round trip through a vector register. On the v1
+	// baseline its fallback would introduce spills around the call.
 	var zero2 archsimd.Uint64x2
 
 	st := *state
@@ -392,13 +391,21 @@ func decodeVBMI2(dst, src []byte, state *State) (int, int, End) {
 					j := bits.TrailingZeros64(bad)
 					keep &= 1<<uint(j) - 1
 					out.Compress(archsimd.Mask8x64FromBits(keep)).StoreArray((*[64]uint8)(dp))
-					cnt = int(zero2.SetElem(0, keep).OnesCount().GetElem(0))
+					if scalarPopcnt {
+						cnt = bits.OnesCount64(keep)
+					} else {
+						cnt = int(zero2.SetElem(0, keep).OnesCount().GetElem(0))
+					}
 					i = int(uintptr(sp)-uintptr(sbase)) + j
 					bailed = true
 					break
 				}
 				out.Compress(keepK).StoreArray((*[64]uint8)(dp))
-				cnt = int(zero2.SetElem(0, keep).OnesCount().GetElem(0))
+				if scalarPopcnt {
+					cnt = bits.OnesCount64(keep)
+				} else {
+					cnt = int(zero2.SetElem(0, keep).OnesCount().GetElem(0))
+				}
 				if uintptr(sp)+64 > uintptr(last) {
 					i = int(uintptr(sp)-uintptr(sbase)) + 64
 					break
