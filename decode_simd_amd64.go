@@ -84,8 +84,8 @@ func decode(dst, src []byte, state *State) (int, int, End) {
 	return decodeScalar(dst, src, state)
 }
 
-// decodeSIMD uses AVX2 for complete 64-byte blocks. AVX handles tails
-// and exceptional blocks, including stuffed dots. The state machine
+// decodeSIMD uses AVX2 for complete 64-byte blocks, plain stuffed dots
+// included. AVX handles tails and exceptional blocks. The state machine
 // resolves pending escapes, framing and incomplete sequences.
 //
 // A vector store can extend past the output into the unused part of dst.
