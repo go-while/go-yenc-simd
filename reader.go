@@ -617,14 +617,21 @@ func Decode(article []byte) ([]byte, Meta, error) {
 // article, DecodeInto uses a separate output buffer and leaves article intact.
 //
 // DecodeInto may overwrite any byte within cap(dst), even on error. Use the
-// returned slice and finish using it before reusing its backing storage.
+// returned slice and finish using it before reusing its backing storage. On
+// an error before the data (in or before the =ybegin and =ypart lines) it
+// returns dst[:0], or an empty slice for a nil dst, so a loop that passes
+// the last result back in keeps its buffer.
 func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
+	none := dst[:0] // the result of an error before the data: never nil
+	if none == nil {
+		none = []byte{}
+	}
 	var m Meta
 	rest := article
 	prevCRLF := true
 	for {
 		if len(rest) == 0 {
-			return []byte{}, m, ErrNoYbegin
+			return none, m, ErrNoYbegin
 		}
 		line, more, lf, crlf := cutLine(rest)
 		dot := prevCRLF && crlf && bytes.Equal(line, []byte("."))
@@ -632,32 +639,32 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 		rest = more
 		if !bytes.HasPrefix(line, []byte("=ybegin ")) {
 			if dot {
-				return []byte{}, m, ErrNoYbegin
+				return none, m, ErrNoYbegin
 			}
 			continue
 		}
 		if !lf { // the input ends inside the =ybegin line
-			return []byte{}, m, ErrTruncated
+			return none, m, ErrTruncated
 		}
 		if len(line) > maxControlLine {
-			return []byte{}, m, errLong("=ybegin")
+			return none, m, errLong("=ybegin")
 		}
 		if err := m.parseBegin(line, ""); err != nil {
-			return []byte{}, m, err
+			return none, m, err
 		}
 		if m.Part > 0 {
 			part, more, lf, crlf := cutLine(rest)
 			dot := prevCRLF && crlf && bytes.Equal(part, []byte("."))
 			prevCRLF = crlf
 			if !lf || dot {
-				return []byte{}, m, ErrTruncated // =ybegin seen: the article was cut short
+				return none, m, ErrTruncated // =ybegin seen: the article was cut short
 			}
 			rest = more
 			if len(part) > maxControlLine {
-				return []byte{}, m, errLong("=ypart")
+				return none, m, errLong("=ypart")
 			}
 			if err := m.parsePart(part); err != nil {
-				return []byte{}, m, err
+				return none, m, err
 			}
 		}
 		break

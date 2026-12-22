@@ -138,3 +138,18 @@ func TestDecodeIntoUnderstatedSize(t *testing.T) {
 		t.Fatalf("got %d bytes and %v", len(got), err)
 	}
 }
+
+// An error before the data returns dst[:0], so a caller that passes the
+// last result back in keeps its buffer; Decode gets a non-nil empty slice.
+func TestDecodeIntoHeaderErrorKeepsDst(t *testing.T) {
+	for _, article := range []string{"", "text\r\n.\r\n", "=ybegin size=x name=a\r\n", "=ybegin part=1 size=9 name=a\r\n=ypart begin=5\r\n"} {
+		dst := make([]byte, 3, 100)
+		got, _, err := DecodeInto(dst, []byte(article))
+		if err == nil || len(got) != 0 || cap(got) != 100 || &got[:1][0] != &dst[0] {
+			t.Fatalf("%q: %d/%d bytes, %v", article, len(got), cap(got), err)
+		}
+		if got, _, err := Decode([]byte(article)); err == nil || got == nil || len(got) != 0 {
+			t.Fatalf("Decode %q: %v, %v", article, got, err)
+		}
+	}
+}
