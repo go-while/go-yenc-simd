@@ -220,10 +220,11 @@ var nibCRLF = func() (t [32]uint8) {
 }()
 
 // steps32 decodes whole AVX2 blocks. An '=' immediately before a control
-// byte or 'y', or a dot immediately after LF, sends the block to steps16
-// or the state machine. This catches escaped controls, "==", "=y" and
-// "\n." even across blocks. A normal escape at line start can stay in
-// the loop. stateAfter recovers a pending "=y" prefix on return.
+// byte or 'y', or a dot immediately after LF that is not a plain stuffed
+// dot (stuffedDots), sends the block to steps16 or the state machine. This
+// catches escaped controls, "==", "=y" and "\n." even across blocks. A
+// normal escape at line start can stay in the loop. stateAfter recovers a
+// pending "=y" prefix on return.
 //
 // Each output lane is at most 16 bytes. The next store overwrites the
 // garbage at its end. With p <= i and i+64 <= len(src) <= len(dst), even
@@ -275,7 +276,15 @@ func steps32(dst, src []byte, p, i int) (int, int) {
 			bad0 := esc0.And(c0.Or(v0.Equal(ky))).Or(b0.Equal(lf).And(v0.Equal(dot)))
 			bad1 := esc1.And(c1.Or(v1.Equal(ky))).Or(b1.Equal(lf).And(v1.Equal(dot)))
 			if !bad0.Or(bad1).ToInt8x32().IsZero() {
-				break
+				// Every line has a 1 in 256 chance to start with a stuffed
+				// dot: drop it like a control byte when it is one. Anything
+				// else goes to steps16 or the state machine.
+				bad := uint64(bad1.ToBits())<<32 | uint64(bad0.ToBits())
+				if !stuffedDots(src, int(uintptr(sq)-uintptr(unsafe.Pointer(unsafe.SliceData(src)))), bad) {
+					break
+				}
+				m0 |= uint32(bad)
+				m1 |= uint32(bad >> 32)
 			}
 			out0 := v0.Sub(k42).Sub(k64.Masked(esc0))
 			out1 := v1.Sub(k42).Sub(k64.Masked(esc1))
@@ -312,6 +321,21 @@ func steps32(dst, src []byte, p, i int) (int, int) {
 		sq = unsafe.Add(sq, 64)
 	}
 	return int(uintptr(dq) - uintptr(unsafe.Pointer(unsafe.SliceData(dst)))), int(uintptr(sq) - uintptr(unsafe.Pointer(unsafe.SliceData(src))))
+}
+
+// stuffedDots reports whether every byte src[off+k] for the bits k of bad
+// (steps32's bad bytes) is a stuffed dot the state machine would drop. A bad
+// '.' follows a '\n'; it is one when "\r\n." is followed by a byte that is
+// neither '\r' ("\r\n.\r\n" ends the article) nor '=' ("\r\n.=y" ends the
+// part). Any other bad byte is an escape.
+func stuffedDots(src []byte, off int, bad uint64) bool {
+	for ; bad != 0; bad &= bad - 1 {
+		k := off + bits.TrailingZeros64(bad)
+		if k < 2 || k+1 >= len(src) || src[k] != '.' || src[k-2] != '\r' || src[k+1] == '\r' || src[k+1] == '=' {
+			return false
+		}
+	}
+	return true
 }
 
 // shiftUp1 are VPERMI2B indices that move a vector up by one byte, filling
