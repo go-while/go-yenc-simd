@@ -84,44 +84,55 @@ func decode(dst, src []byte, state *State) (int, int, End) {
 	return decodeScalar(dst, src, state)
 }
 
-// decodeSIMD is the state machine with vector loops. Once in StateNone it
-// decodes 64 bytes per step (AVX2, steps32), then 32 or 16 (AVX, steps16)
-// near the end of src: plain bytes, escapes ('=' + byte), line breaks and
-// stuffed dots ("\r\n." drops the dot). A step without a '=', '\r' or '\n'
-// is just stored minus 42 (the one branch on the data); the others work out
-// escapes and line starts from loads one and two bytes back, so a block may
-// start or end anywhere, even inside "\r\n" or after '='. A block with
-// anything the vector code doesn't do ends the loops: "==" (which '='
-// escapes which?), an escaped \r or \n (invalid yEnc; rapidyenc has quirks
-// for it) and the end sequences "\r\n=y", "\r\n.\r", "\r\n.=". The state
-// machine takes it from there, one byte at a time.
+// decodeSIMD uses AVX2 for complete 64-byte blocks. AVX handles tails
+// and exceptional blocks, including stuffed dots. The state machine
+// resolves pending escapes, framing and incomplete sequences.
 //
-// Stores write whole vectors at dst[p:]; the bytes past the output are
-// overwritten later. That needs len(dst) >= len(src) and p <= i (see the
-// loops for their bounds).
-//
-// The loops are separate functions, called once per run of blocks: a loop
-// in a function that also calls the state machine kept its vector constants
-// on the stack, and a bounds check or a load of hasAVX2 per block costs
-// more than the call.
+// A vector store can extend past the output into the unused part of dst.
+// Each loop needs len(dst) >= len(src) and p <= i. Keep the loops separate
+// from the state machine so the compiler can hold constants in registers.
 func decodeSIMD(dst, src []byte, state *State) (int, int, End) {
+	// Even the AVX tail needs two preceding bytes and 24 input bytes.
+	if len(src) < 26 {
+		return decodeScalar(dst, src, state)
+	}
 	packOnce.Do(fillPack)
 	st := *state
 	p, i, n := 0, 0, len(src)
 	for i < n {
-		// The vector loops need the bytes before i to mean what they say: in
-		// StateNone src[i-1] can't be an unescaped '\r' or end "\r\n", but it
-		// can be an escaped '='.
-		if st == StateNone && i >= 2 && i+24 <= n && src[i-1] != '=' {
+		// steps32 can start at zero without history when the first byte
+		// acts as it would inside a line. steps16 needs two prior bytes.
+		inside := st == StateNone && (i == 0 || src[i-1] != '=')
+		if hasAVX2 && n-i >= 64 && (inside ||
+			i == 0 && st == StateCRLF && src[0] != '.' && src[0] != '=') {
 			start := i
-			if hasAVX2 {
-				p, i = steps32(dst, src, p, i)
+			p, i = steps32(dst, src, p, i)
+			archsimd.ClearAVXUpperBits()
+			if i != start {
+				st = stateAfter(src, i)
+				if i == n {
+					break
+				}
 			}
-			p, i = steps16(dst, src, p, i)
-			archsimd.ClearAVXUpperBits() // VZEROUPPER: the SSE code after us (crc32) must not pay for dirty upper halves
+		}
+		if i >= 2 && n-i >= 24 && st == StateNone && src[i-1] != '=' {
+			start, limit := i, n
+			// Give steps16 at most one exceptional block before
+			// resuming AVX2. Its final lane needs 8 bytes of lookahead.
+			if hasAVX2 && n-i > 72 {
+				limit = i + 72
+			}
+			p, i = steps16(dst, src[:limit], p, i)
+			archsimd.ClearAVXUpperBits()
 			if i != start {
 				st = stateAfter(src, i)
 				continue
+			}
+		}
+		if st == StateNone && n-i < 24 {
+			p, i = decodePlain(dst, src, p, i)
+			if i == n {
+				break
 			}
 		}
 		// one byte through the state machine
@@ -137,10 +148,8 @@ func decodeSIMD(dst, src []byte, state *State) (int, int, End) {
 	return p, n, EndNone
 }
 
-// pack holds the tables of the AVX2 and AVX loops in one struct, so that one
-// register addresses both: 576 KiB, filled by fillPack before the first
-// decode (0.2 ms on a 2 GHz Comet Lake, 0.06 ms on a Zen 5; a CPU with
-// AVX-512 VBMI2 never needs it).
+// pack holds 512 KiB of shuffle indices and, on GOAMD64 v1, a 64 KiB
+// count table. A single register can address both tables.
 //
 // idx[m] are VPSHUFB indices that pack the bytes NOT in the low 15 bits of
 // drop mask m (bit set = dropped) of a 16-byte lane to the front, byte 15
@@ -150,11 +159,10 @@ func decodeSIMD(dst, src []byte, state *State) (int, int, End) {
 // overwritten by the next store.
 //
 // cnt[m] is the number of bits clear in the 16-bit mask m: the bytes a lane
-// keeps. A table, not bits.OnesCount: its fallback call (for CPUs without
-// POPCNT) made the compiler reload every vector constant in the loop.
+// keeps. The v1 table avoids a CPU check and fallback call per lane.
 var pack struct {
 	idx [1 << 15][16]int8
-	cnt [1 << 16]uint8
+	cnt [countTableSize]uint8
 }
 
 var packOnce sync.Once
@@ -176,9 +184,11 @@ func fillPack() {
 		dst := (*[2]uint64)(unsafe.Pointer(&pack.idx[m]))
 		dst[0], dst[1] = lo, hi
 	}
-	pack.cnt[0] = 16
-	for m := 1; m < 1<<16; m++ {
-		pack.cnt[m] = pack.cnt[m>>1] - uint8(m&1)
+	if cnt := pack.cnt[:]; len(cnt) != 0 {
+		cnt[0] = 16
+		for m := 1; m < len(cnt); m++ {
+			cnt[m] = cnt[m>>1] - uint8(m&1)
+		}
 	}
 }
 
@@ -209,99 +219,99 @@ var nibCRLF = func() (t [32]uint8) {
 	return
 }()
 
-// steps32 decodes 64 bytes per step from src[i] with AVX2 while 72 bytes are
-// left and no block needs the state machine (see decodeSIMD). The caller
-// guarantees the state machine invariant at i.
+// steps32 decodes whole AVX2 blocks. An '=' immediately before a control
+// byte or 'y', or a dot immediately after LF, sends the block to steps16
+// or the state machine. This catches escaped controls, "==", "=y" and
+// "\n." even across blocks. A normal escape at line start can stay in
+// the loop. stateAfter recovers a pending "=y" prefix on return.
 //
-// A step is two 32-byte vectors. If neither has a '=', '\r' or '\n', and the
-// byte before the step is plain (notPlain, from the step before: a step that
-// ends in a special byte, or in a stuffed dot, which is harmless), the output
-// is the 64 bytes minus 42. Otherwise each vector is packed with two shuffles
-// from pack, one per 16 bytes, each followed by a 16-byte store at the output
-// position so far; the second store overwrites the garbage of the first. With
-// random data a step in five takes the fast path, so the branch is
-// mispredicted that often; with text almost every step does.
-//
-// Bounds (unchecked loads and stores; i+72 <= n = len(src) <= len(dst),
-// p <= i, i >= 2): the loads are src[i-2:i+65), the stores reach dst[p+64).
+// Each output lane is at most 16 bytes. The next store overwrites the
+// garbage at its end. With p <= i and i+64 <= len(src) <= len(dst), even
+// the last whole lane fits. The first block needs one byte of history.
+// At offset zero the caller ruled out a pending escape or special line
+// start, so supply a neutral byte before the first 31 bytes.
 func steps32(dst, src []byte, p, i int) (int, int) {
-	if len(src) < 72 {
+	if len(src)-i < 64 {
 		return p, i
 	}
 	eq := archsimd.BroadcastUint8x32('=')
 	cr := archsimd.BroadcastUint8x32('\r')
 	lf := archsimd.BroadcastUint8x32('\n')
 	dot := archsimd.BroadcastUint8x32('.')
+	ky := archsimd.BroadcastUint8x32('y')
 	k42 := archsimd.BroadcastUint8x32(42)
 	k64 := archsimd.BroadcastUint8x32(64)
-	yCR := archsimd.LoadUint8x32Array(&nibYCR)
-	idx8 := (*[1 << 16][8]int8)(unsafe.Pointer(&pack.idx)) // pack.idx in 8-byte halves: an index the CPU can scale
-	idx := func(m uint32) archsimd.Int8x16 {               // pack.idx[m&0x7fff]
+	idx8 := (*[1 << 16][8]int8)(unsafe.Pointer(&pack.idx))
+	idx := func(m uint32) archsimd.Int8x16 {
 		return archsimd.LoadInt8x16Array((*[16]int8)(unsafe.Pointer(&idx8[(m&0x7fff)<<1])))
 	}
-	cnt := func(m uint32) int { return int(pack.cnt[m&0xffff]) }
-	sq := unsafe.Add(unsafe.Pointer(unsafe.SliceData(src)), i) // &src[i]
-	dq := unsafe.Add(unsafe.Pointer(unsafe.SliceData(dst)), p) // &dst[p]
-	last := unsafe.Add(unsafe.Pointer(unsafe.SliceData(src)), len(src)-72)
-	notPlain := uint32(0) // the caller guarantees a plain byte before src[i]
-	for uintptr(sq) <= uintptr(last) {
+	sq := unsafe.Add(unsafe.Pointer(unsafe.SliceData(src)), i)
+	dq := unsafe.Add(unsafe.Pointer(unsafe.SliceData(dst)), p)
+	last := unsafe.Add(unsafe.Pointer(unsafe.SliceData(src)), len(src)-64)
+	var head [32]byte
+	var prev unsafe.Pointer
+	if i == 0 {
+		copy(head[1:], src[:31])
+		prev = unsafe.Pointer(&head)
+	} else {
+		prev = unsafe.Add(sq, -1)
+	}
+	notPlain := false // the previous block ended in a control byte
+	for {
 		v0 := archsimd.LoadUint8x32Array(at32(sq, 0))
 		v1 := archsimd.LoadUint8x32Array(at32(sq, 32))
-		ctl0 := v0.Equal(eq).Or(v0.Equal(cr)).Or(v0.Equal(lf)) // '=', '\r', '\n' are never output
-		ctl1 := v1.Equal(eq).Or(v1.Equal(cr)).Or(v1.Equal(lf))
-		if ctl0.Or(ctl1).ToBits()|notPlain == 0 {
-			v0.Sub(k42).StoreArray((*[32]uint8)(dq))
-			v1.Sub(k42).StoreArray((*[32]uint8)(unsafe.Add(dq, 32)))
-			dq = unsafe.Add(dq, 64)
+		e0, e1 := v0.Equal(eq), v1.Equal(eq)
+		c0 := e0.Or(v0.Equal(cr)).Or(v0.Equal(lf))
+		c1 := e1.Or(v1.Equal(cr)).Or(v1.Equal(lf))
+		m0, m1 := c0.ToBits(), c1.ToBits()
+		advance := 64
+		if m0|m1 == 0 && !notPlain {
+			v0.Sub(k42).StoreArray(at32(dq, 0))
+			v1.Sub(k42).StoreArray(at32(dq, 32))
 		} else {
-			// the first vector
-			b1 := archsimd.LoadUint8x32Array(at32(sq, -1)) // the byte before each byte
-			b2 := archsimd.LoadUint8x32Array(at32(sq, -2)) // and the one before that
-			a1 := archsimd.LoadUint8x32Array(at32(sq, 1))  // the byte after
-			esc := b1.Equal(eq)                            // escaped by the byte before
-			// right after "\r\n", a '=' or '.'
-			ld := b1.Equal(lf).And(b2.Equal(cr)).And(v0.Equal(eq).Or(v0.Equal(dot)))
-			// "==" (the second '=' would be escaped), an escaped \r or \n;
-			// "\r\n=y", "\r\n.\r" and "\r\n.=" (end sequences: a line-start
-			// '=' or '.' before 'y', '\r' or '='; "\r\n.y", "\r\n=\r" and
-			// "\r\n==" are flagged too, needlessly but harmlessly)
-			bad := esc.And(ctl0).Or(ld.And(a1.Equal(yCR.PermuteOrZeroGrouped(a1.AsInt8x32())).Or(a1.Equal(eq))))
-			if !bad.ToInt8x32().IsZero() {
+			b0 := archsimd.LoadUint8x32Array(at32(prev, 0))
+			b1 := archsimd.LoadUint8x32Array(at32(sq, 31))
+			esc0, esc1 := b0.Equal(eq), b1.Equal(eq)
+			bad0 := esc0.And(c0.Or(v0.Equal(ky))).Or(b0.Equal(lf).And(v0.Equal(dot)))
+			bad1 := esc1.And(c1.Or(v1.Equal(ky))).Or(b1.Equal(lf).And(v1.Equal(dot)))
+			if !bad0.Or(bad1).ToInt8x32().IsZero() {
 				break
 			}
-			drop := ctl0.Or(ld).ToBits() // not output: ctl and the stuffed dot
-			// escaped bytes lose 42+64, the others 42
-			out := v0.Sub(k42).Sub(k64.Masked(esc))
-			out.GetLo().PermuteOrZero(idx(drop)).StoreArray((*[16]uint8)(dq))
-			dq = unsafe.Add(dq, cnt(drop))
-			drop >>= 16
-			out.GetHi().PermuteOrZero(idx(drop)).StoreArray((*[16]uint8)(dq))
-			dq = unsafe.Add(dq, cnt(drop))
-			// the second vector, the same (loaded again: a register less to keep)
-			v1 = archsimd.LoadUint8x32Array(at32(sq, 32))
-			b1 = archsimd.LoadUint8x32Array(at32(sq, 31))
-			b2 = archsimd.LoadUint8x32Array(at32(sq, 30))
-			a1 = archsimd.LoadUint8x32Array(at32(sq, 33))
-			esc = b1.Equal(eq)
-			ld = b1.Equal(lf).And(b2.Equal(cr)).And(v1.Equal(eq).Or(v1.Equal(dot)))
-			bad = esc.And(ctl1).Or(ld.And(a1.Equal(yCR.PermuteOrZeroGrouped(a1.AsInt8x32())).Or(a1.Equal(eq))))
-			if !bad.ToInt8x32().IsZero() {
-				sq = unsafe.Add(sq, 32) // the first vector is done
-				break
+			out0 := v0.Sub(k42).Sub(k64.Masked(esc0))
+			out1 := v1.Sub(k42).Sub(k64.Masked(esc1))
+			notPlain = m1>>31 != 0
+			// Store all four lanes relative to dq. Counting each prefix
+			// independently breaks the chain of output pointer updates.
+			var a, b, c int
+			if scalarPopcnt {
+				keep := ^(uint64(m1)<<32 | uint64(m0))
+				a = bits.OnesCount16(uint16(keep))
+				b = bits.OnesCount32(uint32(keep))
+				c = bits.OnesCount64(keep & 0xffffffffffff)
+				advance = bits.OnesCount64(keep)
+			} else {
+				a = int(pack.cnt[uint16(m0)])
+				b = a + int(pack.cnt[m0>>16])
+				lo := int(pack.cnt[uint16(m1)])
+				c = b + lo
+				advance = b + (lo + int(pack.cnt[m1>>16]))
 			}
-			drop = ctl1.Or(ld).ToBits()
-			out = v1.Sub(k42).Sub(k64.Masked(esc))
-			out.GetLo().PermuteOrZero(idx(drop)).StoreArray((*[16]uint8)(dq))
-			dq = unsafe.Add(dq, cnt(drop))
-			notPlain = drop >> 31 // the last byte was dropped: special (or a stuffed dot)
-			drop >>= 16
-			out.GetHi().PermuteOrZero(idx(drop)).StoreArray((*[16]uint8)(dq))
-			dq = unsafe.Add(dq, cnt(drop))
+			out0.GetLo().PermuteOrZero(idx(m0)).StoreArray(at16(dq, 0))
+			out0.GetHi().PermuteOrZero(idx(m0 >> 16)).StoreArray(at16(dq, a))
+			out1.GetLo().PermuteOrZero(idx(m1)).StoreArray(at16(dq, b))
+			out1.GetHi().PermuteOrZero(idx(m1 >> 16)).StoreArray(at16(dq, c))
 		}
+		// The last store can fill dst exactly. Only advance the
+		// pointer when another complete block follows.
+		if uintptr(sq)+64 > uintptr(last) {
+			i = len(src) - int(uintptr(last)-uintptr(sq))
+			return int(uintptr(dq)-uintptr(unsafe.Pointer(unsafe.SliceData(dst)))) + advance, i
+		}
+		dq = unsafe.Add(dq, advance)
+		prev = unsafe.Add(sq, 63)
 		sq = unsafe.Add(sq, 64)
 	}
-	return int(uintptr(dq) - uintptr(unsafe.Pointer(unsafe.SliceData(dst)))),
-		int(uintptr(sq) - uintptr(unsafe.Pointer(unsafe.SliceData(src))))
+	return int(uintptr(dq) - uintptr(unsafe.Pointer(unsafe.SliceData(dst)))), int(uintptr(sq) - uintptr(unsafe.Pointer(unsafe.SliceData(src))))
 }
 
 // shiftUp1 are VPERMI2B indices that move a vector up by one byte, filling
@@ -504,8 +514,7 @@ func fill16(c byte) (t [16]uint8) {
 // 24 bytes are left and no block needs the state machine. It also decodes
 // the tail of src after steps32, so a step is one vector, and the fast path
 // takes two while 48 bytes are left. The caller guarantees the state machine
-// invariant at i (see decodeSIMD), but src[i-1] may be a '=' or "\r\n"
-// (where steps32 stopped): notPlain starts from it.
+// invariant at i (see decodeSIMD).
 //
 // Bounds (unchecked; i+24 <= len(src) <= len(dst), p <= i, i >= 2): a step
 // loads src[i-2:i+17) and stores dst[p:p+16); the fast path loads
@@ -526,7 +535,12 @@ func steps16(dst, src []byte, p, i int) (int, int) {
 	idx := func(m uint32) archsimd.Int8x16 {               // pack.idx[m&0x7fff]
 		return archsimd.LoadInt8x16Array((*[16]int8)(unsafe.Pointer(&idx8[(m&0x7fff)<<1])))
 	}
-	cnt := func(m uint32) int { return int(pack.cnt[m&0xffff]) }
+	cnt := func(m uint32) int {
+		if scalarPopcnt {
+			return 16 - bits.OnesCount16(uint16(m))
+		}
+		return int(pack.cnt[m&0xffff])
+	}
 	sq := unsafe.Add(unsafe.Pointer(unsafe.SliceData(src)), i) // &src[i]
 	dq := unsafe.Add(unsafe.Pointer(unsafe.SliceData(dst)), p) // &dst[p]
 	last := unsafe.Add(unsafe.Pointer(unsafe.SliceData(src)), len(src)-24)
@@ -534,11 +548,7 @@ func steps16(dst, src []byte, p, i int) (int, int) {
 	if len(src) >= 48 {
 		pair = unsafe.Add(unsafe.Pointer(unsafe.SliceData(src)), len(src)-48)
 	}
-	// the context at src[i]: steps32 may have stopped after a '=' or "\r\n"
 	notPlain := uint32(0)
-	if c := src[i-1]; c == '=' || c == '\n' && src[i-2] == '\r' {
-		notPlain = 1
-	}
 	for uintptr(sq) <= uintptr(last) {
 		v0 := archsimd.LoadUint8x16Array(at16(sq, 0))
 		ctl0 := v0.Equal(eq).Or(v0.Equal(crlf.PermuteOrZero(v0.AsInt8x16()))) // '=', '\r', '\n' are never output

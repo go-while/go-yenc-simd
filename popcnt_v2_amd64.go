@@ -4,3 +4,4 @@ package yencsimd
 
 // The compiler emits a single POPCNT on this baseline.
 const scalarPopcnt = true
+const countTableSize = 0
