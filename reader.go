@@ -720,20 +720,26 @@ func decodeBody(dst, src []byte, st State) ([]byte, int, End) {
 	var tail [64]byte
 	for i < len(src) {
 		out := dst[p:]
-		// At an exact fit we still have to consume the line break and
-		// "=y". Only grow when more payload actually arrives.
-		if len(out) == 0 {
+		// Near the end of dst, decode into tail: at an exact fit we still
+		// have to consume the line break and "=y", and a few bytes of room
+		// must not mean calls of a few bytes each (a run of empty lines
+		// would go one byte per call). Only grow when more payload
+		// actually arrives.
+		small := len(out) < len(tail)
+		if small {
 			out = tail[:]
 		}
 		chunk := src[i : i+min(len(out), len(src)-i)]
 		n, used, end, _ := DecodeIncremental(out, chunk, &st)
-		if n > len(dst)-p {
-			// One allocation suffices. Bound it by the remaining input,
-			// independent of any sizes claimed in the article.
-			grown := make([]byte, p+(len(src)-i))
-			copy(grown, dst)
-			copy(grown[p:], tail[:n])
-			dst = grown
+		if small {
+			if n > len(dst)-p {
+				// One allocation suffices. Bound it by the remaining input,
+				// independent of any sizes claimed in the article.
+				grown := make([]byte, p+(len(src)-i))
+				copy(grown, dst[:p])
+				dst = grown
+			}
+			copy(dst[p:], tail[:n])
 		}
 		p += n
 		i += used
