@@ -30,6 +30,13 @@ jobs:
         run: |
           go vet ./...
           go test ./...
+      # GOAMD64=v2 and up counts with POPCNT instead of a table or VPOPCNTQ.
+      - name: Test, GOEXPERIMENT=simd, GOAMD64=v3
+        if: runner.arch == 'X64' && runner.os == 'Linux'
+        env:
+          GOEXPERIMENT: simd
+          GOAMD64: v3
+        run: go test ./...
       # Fuzzing and -race (which turns on checkptr, the check of the vector
       # loops' unsafe pointer arithmetic) on arm64 (NEON) and x86 Linux (every
       # kernel the runner's CPU has: GitHub's x86 runners vary, some with
