@@ -338,26 +338,25 @@ var shiftUp1 = func() (t [64]uint8) {
 // mask cut there) and the state machine takes over at it, so a bail-out costs
 // one block and a few bytes, not a byte loop over the block.
 func decodeVBMI2(dst, src []byte, state *State) (int, int, End) {
-	eq := archsimd.BroadcastUint8x64('=')
-	cr := archsimd.BroadcastUint8x64('\r')
-	lf := archsimd.BroadcastUint8x64('\n')
-	dot := archsimd.BroadcastUint8x64('.')
-	ky := archsimd.BroadcastUint8x64('y')
-	one := archsimd.BroadcastUint8x64(1)
-	k106 := archsimd.BroadcastUint8x64(42 + 64)
-	ones := archsimd.BroadcastUint8x64(0xff)
-	up1 := archsimd.LoadUint8x64Array(&shiftUp1)
-	var zero archsimd.Uint8x64
-	// At GOAMD64 v2 and above bits.OnesCount64 compiles to POPCNT,
-	// avoiding the round trip through a vector register. On the v1
-	// baseline its fallback would introduce spills around the call.
-	var zero2 archsimd.Uint64x2
-
 	st := *state
 	p, i, n := 0, 0, len(src)
 	for i < n {
 		if st == StateNone && i >= 2 && i+72 <= n && src[i-1] != '=' {
 			start := i
+			eq := archsimd.BroadcastUint8x64('=')
+			cr := archsimd.BroadcastUint8x64('\r')
+			lf := archsimd.BroadcastUint8x64('\n')
+			dot := archsimd.BroadcastUint8x64('.')
+			ky := archsimd.BroadcastUint8x64('y')
+			one := archsimd.BroadcastUint8x64(1)
+			k106 := archsimd.BroadcastUint8x64(42 + 64)
+			ones := archsimd.BroadcastUint8x64(0xff)
+			up1 := archsimd.LoadUint8x64Array(&shiftUp1)
+			var zero archsimd.Uint8x64
+			// At GOAMD64 v2 and above bits.OnesCount64 compiles to POPCNT,
+			// avoiding the round trip through a vector register. On the v1
+			// baseline its fallback would introduce spills around the call.
+			var zero2 archsimd.Uint64x2
 			// The loop walks with pointers, sp = &src[i] and dp = &dst[p].
 			// unchecked: it loads src[i-2:i+64] with i >= 2 and i+64 <= n, and
 			// stores dst[p:p+64] with p <= i, so p+64 <= n <= len(dst). The
