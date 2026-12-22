@@ -666,10 +666,11 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 	if !prevCRLF {
 		st = StateNone
 	}
-	// A short buffer would require copying the prefix on growth. Use
-	// the declared range only as a hint to skip that copy. Allocation
-	// sizes always come from the input we actually have.
-	if m.End-m.Begin+1 > int64(cap(dst)) || overlaps(dst[:cap(dst)], article) {
+	// dst is enough when it holds the declared size or all of rest (the
+	// output is never longer), so the declared size never makes us drop a
+	// buffer that holds the input we have. A new buffer gets len(rest)
+	// (decodeBody), never a size the article only claims.
+	if min(m.End-m.Begin+1, int64(len(rest))) > int64(cap(dst)) || overlaps(dst[:cap(dst)], article) {
 		dst = nil
 	}
 	data, ns, end := decodeBody(dst, rest, st)
