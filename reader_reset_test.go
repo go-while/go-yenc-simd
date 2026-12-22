@@ -85,3 +85,35 @@ func TestReaderResetNameGap(t *testing.T) {
 		}
 	}
 }
+
+// Reset drops the buffer of an overlong =y line: a Reader kept per
+// connection must not pin it after one broken article.
+func TestReaderResetDropsLongLine(t *testing.T) {
+	article := "=ybegin size=1 name=" + strings.Repeat("a", maxControlLine+10) + "\r\n+\r\n=yend size=1\r\n.\r\n"
+	var d Reader
+	d.Reset(bufio.NewReaderSize(strings.NewReader(article), 4096))
+	if _, err := io.ReadAll(&d); err == nil || cap(d.long) == 0 {
+		t.Fatalf("err %v, cap(long) %d", err, cap(d.long))
+	}
+	d.Reset(strings.NewReader(""))
+	if d.long != nil {
+		t.Fatalf("Reset kept %d bytes", cap(d.long))
+	}
+
+	// With a buffer shorter than an ordinary =ybegin line every article
+	// needs it: then it is reused.
+	ok := singlePart([]byte("next"), "two")
+	br := bufio.NewReaderSize(strings.NewReader(ok+ok), 16)
+	var first *byte
+	for i := range 2 {
+		d.Reset(br)
+		if b, err := io.ReadAll(&d); err != nil || string(b) != "next" || cap(d.long) == 0 {
+			t.Fatalf("article %d: %q, %v, cap(long) %d", i, b, err, cap(d.long))
+		}
+		if p := &d.long[:1][0]; i == 0 {
+			first = p
+		} else if p != first {
+			t.Fatal("16-byte buffer: long line buffer allocated again")
+		}
+	}
+}

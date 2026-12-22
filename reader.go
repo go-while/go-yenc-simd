@@ -135,9 +135,15 @@ func (d *Reader) Reset(r io.Reader) {
 			br = bufio.NewReaderSize(r, readerBufSize)
 		}
 	}
+	long := d.long[:0]
+	if br.Size() >= 4<<10 {
+		// Only a broken or hostile article has a =y line longer than this
+		// buffer: don't pin its 64 KiB in a Reader kept per connection.
+		long = nil
+	}
 	*d = Reader{
 		r: br, owned: !external, state: StateCRLF, prevCRLF: true,
-		dst: d.dst, long: d.long[:0], lastName: d.lastName,
+		dst: d.dst, long: long, lastName: d.lastName,
 	}
 }
 
