@@ -525,7 +525,7 @@ func (m *Meta) parseEnd(rest []byte) (endSize int64, err error) {
 	rest = bytes.TrimRight(rest, "\r")
 	if !isEnd(rest) {
 		// another =y line inside the data (=ypart repeated?): not supported
-		return 0, fmt.Errorf("yencsimd: unexpected line =y%s", truncate(rest))
+		return 0, fmt.Errorf("yencsimd: unexpected line %q", "=y"+string(truncate(rest)))
 	}
 	key := "crc32"
 	if m.Part > 0 {

@@ -161,7 +161,8 @@ func TestDrainReadError(t *testing.T) {
 	}{
 		{name: "after a good =yend", input: noDot},
 		{name: "after a bad crc32=", input: strings.Replace(noDot, fmt.Sprintf("crc32=%08x", crc32.ChecksumIEEE(data)), "crc32=00000000", 1), want: ErrCRC},
-		{name: "after =yending", input: strings.Replace(noDot, "=yend size=", "=yending size=", 1), text: "unexpected line =yending"},
+		{name: "after =yending", input: strings.Replace(noDot, "=yend size=", "=yending size=", 1), text: `unexpected line "=yending`},
+		{name: "after a line with a control byte", input: strings.Replace(noDot, "=yend size=", "=y\x1b[2J size=", 1), text: `unexpected line "=y\x1b[2J size=`},
 		{name: "in the data after a bad size=", input: strings.Replace(good, "=ybegin line=128 size=5000 ", "=ybegin line=128 size=x ", 1)[:len(good)/2], want: ErrHeader},
 		{name: "in the data after a bad =ypart", input: strings.Replace(mp, "=ypart begin=1001 end=2000", "=ypart begin=0 end=999", 1)[:len(mp)/2], want: ErrHeader},
 		// not in the drain, but AtEnd must be false there too
