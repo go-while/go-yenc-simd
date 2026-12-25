@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -164,6 +165,49 @@ func TestKernelISA(t *testing.T) {
 			t.Errorf("kernel %s: no vector instructions found in it; is the disassembly read right?", s.kernel)
 		}
 	}
+
+	// The dispatchers call the vector loops and clear the upper halves of the
+	// vector registers after each call (VZEROUPPER), before any jump, call or
+	// return, and have no vector code of their own that could dirty them
+	// again: the SSE code that runs next (crc32) is slow on Intel CPUs while
+	// they are dirty. (The SSE moves the compiler makes for copies don't
+	// dirty them.) A dispatcher that no longer calls a loop still decodes
+	// right, with the state machine, only slowly.
+	for _, d := range [][]any{{decodeVBMI2, blocksVBMI2}, {decodeSIMD, steps32, steps16}} {
+		n := name(d[0])
+		f := funcs[pkg+n]
+		if f == nil {
+			continue // reported above
+		}
+		calls := map[string]int{} // of each loop
+		var own []isaInst
+		for k, in := range f.insts {
+			if isaNeeds(in)&(fAVX|fAVX512) != 0 && in.text != "VZEROUPPER" {
+				own = append(own, in)
+			}
+			loop, ok := strings.CutPrefix(isaCallee(in.text), pkg)
+			if !ok || !strings.HasPrefix(in.text, "CALL ") || !slices.ContainsFunc(d[1:], func(l any) bool { return name(l) == loop }) {
+				continue
+			}
+			calls[loop]++
+			for k++; k < len(f.insts) && f.insts[k].text != "VZEROUPPER"; k++ {
+				if op, _, _ := strings.Cut(f.insts[k].text, " "); op == "CALL" || op == "RET" || strings.HasPrefix(op, "J") {
+					k = len(f.insts)
+				}
+			}
+			if k >= len(f.insts) {
+				t.Errorf("%s: no VZEROUPPER after the call of %s at %s %#x", n, loop, in.pos, in.addr)
+			}
+		}
+		for _, loop := range d[1:] {
+			if calls[name(loop)] == 0 {
+				t.Errorf("%s does not call %s", n, name(loop))
+			}
+		}
+		if len(own) > 0 {
+			t.Errorf("%s has %d vector instructions of its own, first at %s %#x: %s", n, len(own), own[0].pos, own[0].addr, own[0].text)
+		}
+	}
 }
 
 // isaSets are the kernels, the features their gate guarantees and the
@@ -189,7 +233,7 @@ var isaSets = []struct {
 	// registers it needs VL as well, which AVX512 has)
 	{"avx512vbmi2", "hasVBMI2 (AVX512 F+CD+BW+DQ+VL, VBMI, VBMI2, VPOPCNTDQ)",
 		fAVX | fYMM | fAVX2 | fAVX512 | fVBMI | fVBMI2 | fVPOPCNTDQ,
-		[]any{decodeVBMI2, tailVBMI2}, nil},
+		[]any{decodeVBMI2, blocksVBMI2, tailVBMI2}, nil},
 	// hasAVX2 is AVX2 and AVX; no AVX-512 at all (no EVEX, no X16-X31, no
 	// mask registers), no FMA, no BMI
 	{"avx2", "hasAVX2 (AVX2)", fAVX | fYMM | fAVX2, []any{steps32}, nil},

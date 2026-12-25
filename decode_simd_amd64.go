@@ -347,110 +347,17 @@ var shiftUp1 = func() (t [64]uint8) {
 	return
 }()
 
-// decodeVBMI2 is decodeSIMD for CPUs with AVX-512 VBMI2: 64 bytes per step,
-// packed by VPCOMPRESSB in one instruction instead of shuffle tables. It is a
-// separate function because a function that mentions 512-bit vectors at all
-// uses 512-bit instructions (to zero them) on entry.
-//
-// The rules are vector arithmetic, not mask logic: x^c is zero where x is c,
-// the Min of such vectors is zero where any is (or) and the Max where all
-// are (and). Only two results become bitmaps, bad and keep. On Zen 5 the
-// mask registers are the bottleneck: each compare into one, and each move
-// from one to an integer register, costs about a cycle of the loop.
-//
-// A block with a bad byte is decoded up to that byte (VPCOMPRESSB with the
-// mask cut there) and the state machine takes over at it, so a bail-out costs
-// one block and a few bytes, not a byte loop over the block.
+// decodeVBMI2 is decodeSIMD for CPUs with AVX-512 VBMI2: blocksVBMI2 decodes
+// everything, tails included, up to a byte that needs the state machine. It
+// has no vector code of its own, so the VZEROUPPER after the call is the last
+// vector instruction before the return.
 func decodeVBMI2(dst, src []byte, state *State) (int, int, End) {
 	st := *state
 	p, i, n := 0, 0, len(src)
 	for i < n {
 		if st == StateNone && i >= 2 && i+72 <= n && src[i-1] != '=' {
 			start := i
-			eq := archsimd.BroadcastUint8x64('=')
-			cr := archsimd.BroadcastUint8x64('\r')
-			lf := archsimd.BroadcastUint8x64('\n')
-			dot := archsimd.BroadcastUint8x64('.')
-			ky := archsimd.BroadcastUint8x64('y')
-			one := archsimd.BroadcastUint8x64(1)
-			k106 := archsimd.BroadcastUint8x64(42 + 64)
-			ones := archsimd.BroadcastUint8x64(0xff)
-			up1 := archsimd.LoadUint8x64Array(&shiftUp1)
-			var zero archsimd.Uint8x64
-			// At GOAMD64 v2 and above bits.OnesCount64 compiles to POPCNT,
-			// avoiding the round trip through a vector register. On the v1
-			// baseline its fallback would introduce spills around the call.
-			var zero2 archsimd.Uint64x2
-			// The loop walks with pointers, sp = &src[i] and dp = &dst[p].
-			// unchecked: it loads src[i-2:i+64] with i >= 2 and i+64 <= n, and
-			// stores dst[p:p+64] with p <= i, so p+64 <= n <= len(dst). The
-			// pointers move on only when the next block fits, so they stay
-			// inside src and dst.
-			sbase := unsafe.Pointer(unsafe.SliceData(src))
-			dbase := unsafe.Pointer(unsafe.SliceData(dst))
-			sp := unsafe.Add(sbase, i)
-			dp := unsafe.Add(dbase, p)
-			last := unsafe.Add(sbase, n-64) // where the last block that fits starts
-			// lineX of the block before, for the first byte: no "\r\n=" or
-			// "\r\n." is pending in StateNone (that would be StateCRLFEQ or
-			// StateCRLFDT), so nothing is zero
-			prevLineX := ones
-			cnt := 0
-			bailed := false
-			for {
-				v := archsimd.LoadUint8x64Array((*[64]uint8)(sp))
-				b1 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, -1))) // the byte before each byte
-				b2 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, -2))) // and the one before that
-				xEq := v.Xor(eq)
-				ctl := xEq.Min(v.Xor(cr)).Min(v.Xor(lf))                     // zero at '=', '\r', '\n': never output
-				lineX := b2.Xor(cr).Max(b1.Xor(lf)).Max(xEq.Min(v.Xor(dot))) // zero at "\r\n=" and "\r\n."
-				xA := prevLineX.ConcatPermute(lineX, up1)                    // zero where the byte before is that
-				prevLineX = lineX
-				esc := b1.Xor(eq) // zero where escaped by the byte before
-				// zero at a bad byte: "==" (which '=' escapes which?) and an
-				// escaped \r or \n (invalid; rapidyenc has quirks for it);
-				// "\r\n=y" and "\r\n.\r", "\r\n.=" (end sequences). "\r\n.y"
-				// is flagged too, needlessly but harmlessly: the state
-				// machine agrees.
-				badZ := esc.Max(ctl).Min(xA.Max(ctl.Min(v.Xor(ky))))
-				keepK := ctl.Min(lineX).NotEqual(zero) // not output: ctl and the stuffed dot
-				keep := keepK.ToBits()
-				// escaped bytes lose 42+64, the others 42: min(esc, 1) is 1
-				// where not escaped, so this is v-106+64 there (no mask)
-				out := v.Sub(k106).Add(esc.Min(one).AsUint16x32().ShiftAllLeft(6).AsUint8x64())
-				if bad := badZ.Equal(zero).ToBits(); bad != 0 {
-					// decode up to the bad byte; the state machine takes it
-					// from there (stateAfter sees '=', "\r\n." etc. before it)
-					j := bits.TrailingZeros64(bad)
-					keep &= 1<<uint(j) - 1
-					out.Compress(archsimd.Mask8x64FromBits(keep)).StoreArray((*[64]uint8)(dp))
-					if scalarPopcnt {
-						cnt = bits.OnesCount64(keep)
-					} else {
-						cnt = int(zero2.SetElem(0, keep).OnesCount().GetElem(0))
-					}
-					i = int(uintptr(sp)-uintptr(sbase)) + j
-					bailed = true
-					break
-				}
-				out.Compress(keepK).StoreArray((*[64]uint8)(dp))
-				if scalarPopcnt {
-					cnt = bits.OnesCount64(keep)
-				} else {
-					cnt = int(zero2.SetElem(0, keep).OnesCount().GetElem(0))
-				}
-				if uintptr(sp)+64 > uintptr(last) {
-					i = int(uintptr(sp)-uintptr(sbase)) + 64
-					break
-				}
-				sp = unsafe.Add(sp, 64)
-				dp = unsafe.Add(dp, cnt)
-			}
-			p = int(uintptr(dp)-uintptr(dbase)) + cnt
-			if !bailed && i < n {
-				// the last 1..63 bytes: one more block, overlapping the end
-				p, i = tailVBMI2(dst, src, p, i)
-			}
+			p, i = blocksVBMI2(dst, src, p, i)
 			archsimd.ClearAVXUpperBits() // VZEROUPPER: the SSE code after us (crc32) must not pay for dirty upper halves
 			if i != start {
 				st = stateAfter(src, i)
@@ -469,8 +376,114 @@ func decodeVBMI2(dst, src []byte, state *State) (int, int, End) {
 	return p, n, EndNone
 }
 
+// blocksVBMI2 decodes src from i on, 64 bytes per step, packed by VPCOMPRESSB
+// in one instruction instead of shuffle tables, and the last 1..63 bytes with
+// tailVBMI2. It returns the new p and i: i < len(src) when a bad byte stopped
+// it. It is a separate function because a function that mentions 512-bit
+// vectors at all uses 512-bit instructions (to zero them) on entry, and may
+// load that zero again after a call or a VZEROUPPER.
+// Needs StateNone, src[i-1] != '=', 2 <= i <= len(src)-72 and p <= i.
+//
+// The rules are vector arithmetic, not mask logic: x^c is zero where x is c,
+// the Min of such vectors is zero where any is (or) and the Max where all
+// are (and). Only two results become bitmaps, bad and keep. On Zen 5 the
+// mask registers are the bottleneck: each compare into one, and each move
+// from one to an integer register, costs about a cycle of the loop.
+//
+// A block with a bad byte is decoded up to that byte (VPCOMPRESSB with the
+// mask cut there) and the state machine takes over at it, so a bail-out costs
+// one block and a few bytes, not a byte loop over the block.
+func blocksVBMI2(dst, src []byte, p, i int) (int, int) {
+	n := len(src)
+	eq := archsimd.BroadcastUint8x64('=')
+	cr := archsimd.BroadcastUint8x64('\r')
+	lf := archsimd.BroadcastUint8x64('\n')
+	dot := archsimd.BroadcastUint8x64('.')
+	ky := archsimd.BroadcastUint8x64('y')
+	one := archsimd.BroadcastUint8x64(1)
+	k106 := archsimd.BroadcastUint8x64(42 + 64)
+	ones := archsimd.BroadcastUint8x64(0xff)
+	up1 := archsimd.LoadUint8x64Array(&shiftUp1)
+	var zero archsimd.Uint8x64
+	// At GOAMD64 v2 and above bits.OnesCount64 compiles to POPCNT,
+	// avoiding the round trip through a vector register. On the v1
+	// baseline its fallback would introduce spills around the call.
+	var zero2 archsimd.Uint64x2
+	// The loop walks with pointers, sp = &src[i] and dp = &dst[p].
+	// unchecked: it loads src[i-2:i+64] with i >= 2 and i+64 <= n, and
+	// stores dst[p:p+64] with p <= i, so p+64 <= n <= len(dst). The
+	// pointers move on only when the next block fits, so they stay
+	// inside src and dst.
+	sbase := unsafe.Pointer(unsafe.SliceData(src))
+	dbase := unsafe.Pointer(unsafe.SliceData(dst))
+	sp := unsafe.Add(sbase, i)
+	dp := unsafe.Add(dbase, p)
+	last := unsafe.Add(sbase, n-64) // where the last block that fits starts
+	// lineX of the block before, for the first byte: no "\r\n=" or
+	// "\r\n." is pending in StateNone (that would be StateCRLFEQ or
+	// StateCRLFDT), so nothing is zero
+	prevLineX := ones
+	cnt := 0
+	bailed := false
+	for {
+		v := archsimd.LoadUint8x64Array((*[64]uint8)(sp))
+		b1 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, -1))) // the byte before each byte
+		b2 := archsimd.LoadUint8x64Array((*[64]uint8)(unsafe.Add(sp, -2))) // and the one before that
+		xEq := v.Xor(eq)
+		ctl := xEq.Min(v.Xor(cr)).Min(v.Xor(lf))                     // zero at '=', '\r', '\n': never output
+		lineX := b2.Xor(cr).Max(b1.Xor(lf)).Max(xEq.Min(v.Xor(dot))) // zero at "\r\n=" and "\r\n."
+		xA := prevLineX.ConcatPermute(lineX, up1)                    // zero where the byte before is that
+		prevLineX = lineX
+		esc := b1.Xor(eq) // zero where escaped by the byte before
+		// zero at a bad byte: "==" (which '=' escapes which?) and an
+		// escaped \r or \n (invalid; rapidyenc has quirks for it);
+		// "\r\n=y" and "\r\n.\r", "\r\n.=" (end sequences). "\r\n.y"
+		// is flagged too, needlessly but harmlessly: the state
+		// machine agrees.
+		badZ := esc.Max(ctl).Min(xA.Max(ctl.Min(v.Xor(ky))))
+		keepK := ctl.Min(lineX).NotEqual(zero) // not output: ctl and the stuffed dot
+		keep := keepK.ToBits()
+		// escaped bytes lose 42+64, the others 42: min(esc, 1) is 1
+		// where not escaped, so this is v-106+64 there (no mask)
+		out := v.Sub(k106).Add(esc.Min(one).AsUint16x32().ShiftAllLeft(6).AsUint8x64())
+		if bad := badZ.Equal(zero).ToBits(); bad != 0 {
+			// decode up to the bad byte; the state machine takes it
+			// from there (stateAfter sees '=', "\r\n." etc. before it)
+			j := bits.TrailingZeros64(bad)
+			keep &= 1<<uint(j) - 1
+			out.Compress(archsimd.Mask8x64FromBits(keep)).StoreArray((*[64]uint8)(dp))
+			if scalarPopcnt {
+				cnt = bits.OnesCount64(keep)
+			} else {
+				cnt = int(zero2.SetElem(0, keep).OnesCount().GetElem(0))
+			}
+			i = int(uintptr(sp)-uintptr(sbase)) + j
+			bailed = true
+			break
+		}
+		out.Compress(keepK).StoreArray((*[64]uint8)(dp))
+		if scalarPopcnt {
+			cnt = bits.OnesCount64(keep)
+		} else {
+			cnt = int(zero2.SetElem(0, keep).OnesCount().GetElem(0))
+		}
+		if uintptr(sp)+64 > uintptr(last) {
+			i = int(uintptr(sp)-uintptr(sbase)) + 64
+			break
+		}
+		sp = unsafe.Add(sp, 64)
+		dp = unsafe.Add(dp, cnt)
+	}
+	p = int(uintptr(dp)-uintptr(dbase)) + cnt
+	if !bailed && i < n {
+		// the last 1..63 bytes: one more block, overlapping the end
+		p, i = tailVBMI2(dst, src, p, i)
+	}
+	return p, i
+}
+
 // tailVBMI2 decodes the last 1..63 bytes of src, from i on, as one block that
-// ends at len(src) (the rules are those of decodeVBMI2): the block overlaps
+// ends at len(src) (the rules are those of blocksVBMI2): the block overlaps
 // the ov = 64-(len(src)-i) bytes before i, which are decoded already, so
 // their bits are cleared from keep and bad. The bytes before each byte are in
 // the block. It returns the new p and i: i < len(src) when a bad byte stopped
