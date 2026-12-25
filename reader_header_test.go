@@ -69,6 +69,10 @@ func TestHeaderValues(t *testing.T) {
 			meta: func(m Meta) bool { return m.Part == 2 && m.Total == 3 && m.Begin == 1001 && m.End == 2000 }},
 		{name: "part= without total=", article: sub(mp, " total=3 ", " "), data: part, dotEnd: true,
 			meta: func(m Meta) bool { return m.Part == 2 && m.Total == 0 }},
+		{name: "name= before part=: a part without its number", article: sub(mp, mpBegin, "=ybegin line=128 size=3000 name=big.bin part=2 total=3"), data: part, dotEnd: true,
+			meta: func(m Meta) bool {
+				return m.Name == "big.bin part=2 total=3" && m.Part == 0 && m.Total == 0 && m.Begin == 1001 && m.End == 2000
+			}},
 		{name: "total=0 counts as not given", article: sub(mp, " total=3 ", " total=0 "), data: part, dotEnd: true,
 			meta: func(m Meta) bool { return m.Total == 0 }},
 		{name: "0-byte file as part 1 of 1", article: "=ybegin part=1 total=1 line=128 size=0 name=e.bin\r\n=ypart begin=1 end=0\r\n=yend size=0 part=1 pcrc32=00000000\r\n.\r\n", data: []byte{}, dotEnd: true,
@@ -95,7 +99,6 @@ func TestHeaderValues(t *testing.T) {
 
 		// other =y lines, and posts cut off after =ybegin
 		{name: "=yending is not =yend", article: sub(good, "=yend size=", "=yending size="), want: errAny, dotEnd: true},
-		{name: "name= before part=: =ypart lands in the data", article: sub(mp, mpBegin, "=ybegin line=128 size=3000 name=big.bin part=2 total=3"), want: errAny, dotEnd: true},
 		{name: "multi-part, input ends after =ybegin", article: mp[:strings.Index(mp, "=ypart")], want: ErrTruncated},
 		{name: "multi-part, . line after =ybegin", article: mp[:strings.Index(mp, "=ypart")] + ".\r\n", want: ErrTruncated, dotEnd: true},
 	} {
@@ -144,6 +147,144 @@ func TestHeaderValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestYpartWithoutPart checks a =ypart line after a =ybegin line without
+// part=: it gives the range of the part, but only right after a =ybegin line
+// that ends in CR LF, and only once. Decode, DecodeInto with a buffer of just
+// the decoded size, and Reader give the same data, Meta and error, and Reader
+// leaves the connection at the next response.
+func TestYpartWithoutPart(t *testing.T) {
+	file := randomData(16, 3000)
+	part := string(file[1000:2000])
+	pcrc := fmt.Sprintf("pcrc32=%08x", crc32.ChecksumIEEE(file[1000:2000]))
+	crc := fmt.Sprintf(" crc32=%08x", crc32.ChecksumIEEE(file))
+	article := strings.Replace(multiPart(file, 2, 3, 1001, 2000), "=ybegin part=2 total=3 ", "=ybegin ", 1)
+	const ypart = "=ypart begin=1001 end=2000\r\n"
+	// ypart as data after a bare LF: "=y" is an escape there
+	const asData = "\x0fF7HJ\xf68;=?D\xc7\x06\x06\x07\xf6;D:\xc8\x06\x06\x06"
+	for _, c := range []struct {
+		name, old, new string // the article with old replaced by new
+		want           error  // nil: decodes, or text is set
+		text           string // a plain error with this text
+		data           string
+		begin, end     int64
+	}{
+		{name: "accepted", data: part, begin: 1001, end: 2000},
+		{name: "wrong crc32= of the file", old: crc, new: " crc32=00000000", data: part, begin: 1001, end: 2000},
+		{name: "wrong pcrc32=", old: pcrc, new: "pcrc32=00000000", want: ErrCRC, data: part, begin: 1001, end: 2000},
+		{name: "wrong crc32= of the file, no pcrc32=", old: pcrc + crc, new: "crc32=00000000", data: part, begin: 1001, end: 2000},
+		{name: "range of another size", old: "end=2000", new: "end=1999", want: ErrSize, data: part, begin: 1001, end: 1999},
+		{name: "begin=0", old: "begin=1001", new: "begin=0", want: ErrHeader, begin: 1, end: 3000},
+		{name: "end= beyond size=", old: "end=2000", new: "end=3001", want: ErrHeader, begin: 1, end: 3000},
+		{name: "second =ypart", old: ypart, new: ypart + ypart, text: "=ypart begin=", begin: 1001, end: 2000},
+		{name: "after a data line", old: ypart, new: "kkk\r\n" + ypart, text: "=ypart begin=", data: "AAA", begin: 1, end: 3000},
+		{name: "after an empty line", old: ypart, new: "\r\n" + ypart, text: "=ypart begin=", begin: 1, end: 3000},
+		{name: "after a bare LF", old: "\r\n=ypart", new: "\n=ypart", want: ErrSize, data: asData + part, begin: 1, end: 3000},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(article, c.old) {
+				t.Fatalf("test setup: %q not in article", c.old)
+			}
+			article := strings.Replace(article, c.old, c.new, 1)
+			check := func(how string, got []byte, m Meta, err error) {
+				t.Helper()
+				if c.text == "" && !errors.Is(err, c.want) || c.text != "" && (err == nil || errors.Is(err, ErrHeader) || !strings.Contains(err.Error(), c.text)) {
+					t.Fatalf("%s: err = %v, want %v %s", how, err, c.want, c.text)
+				}
+				if string(got) != c.data || m.Part != 0 || m.Begin != c.begin || m.End != c.end {
+					t.Fatalf("%s: %d bytes (want %d), meta %+v", how, len(got), len(c.data), m)
+				}
+			}
+			got, m, err := Decode([]byte(article))
+			check("Decode", got, m, err)
+			dst := make([]byte, len(c.data))
+			got, m, err = DecodeInto(dst, []byte(article))
+			check("DecodeInto", got, m, err)
+			if err == nil && &got[0] != &dst[0] {
+				t.Fatal("DecodeInto: destination replaced")
+			}
+			readers(t, article+"223 next response\r\n", func(t *testing.T, r io.Reader) {
+				br := bufio.NewReaderSize(r, 16)
+				got, m, err := decodeFrom(br)
+				check("Reader", got, m, err)
+				if rest, _ := io.ReadAll(br); string(rest) != "223 next response\r\n" {
+					t.Fatalf("left on the connection: %q", rest)
+				}
+			})
+		})
+	}
+}
+
+// TestYpartWholeFile checks the CRC of a =ypart line without part= that spans
+// the whole file: pcrc32= if the trailer has it, else crc32=, which is then
+// the CRC of the same bytes. With part= it is pcrc32= only, as for every part.
+func TestYpartWholeFile(t *testing.T) {
+	file := randomData(17, 3000)
+	sum := crc32.ChecksumIEEE(file)
+	whole := "=ybegin line=128 size=3000 name=w.bin\r\n=ypart begin=1 end=3000\r\n" + yencLines(file) + "=yend size=3000"
+	for _, c := range []struct {
+		name, article string
+		want          error
+		hasCRC        bool
+	}{
+		{"crc32= only", whole + fmt.Sprintf(" crc32=%08x", sum), nil, true},
+		{"wrong crc32= only", whole + " crc32=00000000", ErrCRC, true},
+		{"pcrc32= and a wrong crc32=", whole + fmt.Sprintf(" pcrc32=%08x crc32=00000000", sum), nil, true},
+		{"wrong pcrc32= and crc32=", whole + fmt.Sprintf(" pcrc32=00000000 crc32=%08x", sum), ErrCRC, true},
+		{"no CRC", whole, nil, false},
+		{"with part=, a wrong crc32= only", strings.Replace(whole, "=ybegin ", "=ybegin part=1 total=1 ", 1) + " crc32=00000000", nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			article := c.article + "\r\n.\r\n"
+			check := func(how string, got []byte, m Meta, err error) {
+				t.Helper()
+				if !errors.Is(err, c.want) || m.HasCRC != c.hasCRC || !bytes.Equal(got, file) {
+					t.Fatalf("%s: err = %v, want %v; HasCRC = %v, want %v; %d bytes", how, err, c.want, m.HasCRC, c.hasCRC, len(got))
+				}
+			}
+			got, m, err := Decode([]byte(article))
+			check("Decode", got, m, err)
+			readers(t, article, func(t *testing.T, r io.Reader) {
+				got, m, err := decodeFrom(r)
+				check("Reader", got, m, err)
+			})
+		})
+	}
+}
+
+// TestReaderAfterYbegin checks that Reader, when it looks for a =ypart line
+// after =ybegin, does not wait for bytes that a short article does not send,
+// and does not lose a read error.
+func TestReaderAfterYbegin(t *testing.T) {
+	const begin = "=ybegin line=128 size=0 name=x\r\n"
+	errPast := errors.New("read past the article")
+	for _, c := range []struct {
+		rest       string
+		next, want error // what a read after rest gives, and what Reader gives
+	}{
+		{".\r\n", errPast, ErrTruncated},
+		{"=\r\n.\r\n", errPast, ErrTruncated},
+		{"=yend size=0\r\n.\r\n", errPast, nil},
+		{"=ypart begin=1 end=0\r\n.\r\n", errPast, ErrTruncated},
+		{"=ypa", errPast, errPast},
+		{"", io.EOF, ErrTruncated},
+		{"=", io.EOF, ErrTruncated},
+		{"=y", io.EOF, ErrTruncated},
+		{"=ypart ", io.EOF, ErrTruncated},
+	} {
+		readers(t, begin+c.rest, func(t *testing.T, r io.Reader) {
+			_, _, err := decodeFrom(io.MultiReader(r, iotest.ErrReader(c.next)))
+			if err != c.want {
+				t.Fatalf("%q: err = %v, want %v", c.rest, err, c.want)
+			}
+		})
+	}
+	// an error that the underlying reader gives only once
+	d := NewReader(iotest.TimeoutReader(io.MultiReader(strings.NewReader(begin+"=yp"), strings.NewReader("art begin=1 end=0\r\n=yend size=0\r\n.\r\n"))))
+	if _, err := io.ReadAll(d); err != iotest.ErrTimeout || d.AtEnd() {
+		t.Fatalf("err = %v, AtEnd() = %v", err, d.AtEnd())
 	}
 }
 

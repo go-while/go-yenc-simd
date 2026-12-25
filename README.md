@@ -137,7 +137,8 @@ the same holds for `d.Meta()` once `Read` has returned `io.EOF`.
 `meta.Name` is the poster's text too, with the spaces around it cut. It may
 hold path separators, `..` or control bytes: do not open it as a path as it is.
 
-For a part, the CRC checked is the `pcrc32=` of that part.
+For a part, the CRC checked is the `pcrc32=` of that part. (One odd form
+without it has its `crc32=` checked: see the end of the next section.)
 
 ## Header values
 
@@ -154,7 +155,7 @@ give wrong data, a wrong place in the file, or no CRC check:
   bits, and a `=yend` `size=` that is not a number of 0 or more;
 - `size=` only after `name=`: `name=` comes last and runs to the end of the
   line, so keys after it are part of the name;
-- another line where a multi-part post needs its `=ypart` line (a `.` line
+- another line where a post with `part=` needs its `=ypart` line (a `.` line
   or the end of the input there gives `ErrTruncated`);
 - a `=ybegin`, `=ypart` or `=yend` line longer than about 64 KiB (real ones
   are well under 1 KiB), so a broken or hostile article can't make `Reader`
@@ -175,14 +176,18 @@ recognized.
 Up to v0.1.2 some of these decoded: `begin=0`, an `end=` beyond `size=`, a
 bad CRC value (the CRC was then not checked), `size=` after `name=`, and a
 `part=` that is 0, negative or not a number on a post without `=ypart` (it
-was taken as single-part). Two more forms decoded then and now give a plain
-error, as other `=y` lines in the data do: `part=` after `name=` (the post
-is single-part, so its `=ypart` line lands in the data), and a line such as
-`=yending` in place of `=yend`.
+was taken as single-part). A line such as `=yending` in place of `=yend`
+decoded then too, and now gives a plain error, as other `=y` lines in the
+data do: also a `=ypart` line after data, or a second one.
 
 Odd forms that harm nothing still decode: upper-case hex, a CRC without
 leading zeros or with `0x`, `part=` without `total=`, an invalid `total=`
-(ignored), and a missing `crc32=`/`pcrc32=` (the CRC is then not checked).
+(ignored), a missing `crc32=`/`pcrc32=` (the CRC is then not checked), and a
+`=ypart` line right after a `=ybegin` line (ending in CR LF) without `part=`,
+or with `part=` after `name=`: a part with `Begin` and `End`, but `Part` 0
+(v0.2.0 gave a plain error for both). If such a part is the whole file
+(`begin=1`, `end=` the `size=`) and has no `pcrc32=`, its `crc32=` is
+checked: there it is the CRC of the same bytes.
 
 ## Build with SIMD
 

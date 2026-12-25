@@ -25,7 +25,7 @@ var (
 	// ErrHeader: =ybegin has no size=, =ypart has no begin= or end=, a
 	// =ybegin, =ypart or =yend line has an invalid value (size, part, begin,
 	// end, or the crc32/pcrc32 that is checked), or another line comes where
-	// a multi-part post needs =ypart, or one of these lines is longer than
+	// a post with part= needs =ypart, or one of these lines is longer than
 	// about 64 KiB (maxControlLine). part=, crc32=, pcrc32= and =yend size=
 	// may be left out; an invalid total= is ignored.
 	ErrHeader = errors.New("yencsimd: bad =y line")
@@ -37,13 +37,16 @@ var (
 type Meta struct {
 	Name  string // file name (=ybegin name=) without the spaces around it; not a safe path as it is
 	Size  int64  // size of the whole file (=ybegin size=)
-	Part  int    // part number (=ybegin part=), 0 for a single-part post
+	Part  int    // part number (=ybegin part=); 0 if not given: single-part, or =ypart without part=
 	Total int    // number of parts (=ybegin total=), 0 if not given
-	Begin int64  // first byte of this part in the file, 1-based (=ypart begin=); 1 for single-part
-	End   int64  // last byte of this part, inclusive (=ypart end=); Size for single-part
+	Begin int64  // first byte of this part in the file, 1-based (=ypart begin=); 1 without =ypart
+	End   int64  // last byte of this part, inclusive (=ypart end=); Size without =ypart
 
-	CRC32  uint32 // CRC32 the trailer gives for this part (pcrc32=, or crc32= for single-part)
-	HasCRC bool   // whether the trailer had one; without it the CRC isn't checked
+	// CRC32 is what the trailer gives for this data: crc32=, or pcrc32= when
+	// there is a =ypart line (there crc32= only if =ybegin has no part=, the
+	// =ypart line spans the whole file and pcrc32= is missing).
+	CRC32  uint32
+	HasCRC bool // whether the trailer had one; without it the CRC isn't checked
 }
 
 // Reader decodes one yEnc article from an NNTP connection or a buffer.
@@ -71,6 +74,7 @@ type Reader struct {
 
 	owned     bool // r was created here and can be reset
 	started   bool // the =ybegin (and =ypart) lines are read
+	part      bool // there is a =ypart line
 	atEnd     bool // read through the closing "." line or to the end of the input
 	inData    bool // in the yEnc data, between the header lines and =yend
 	truncated bool // the article ended inside the data
@@ -259,7 +263,13 @@ func (d *Reader) readHeader() error {
 		if d.meta.Name != "" {
 			d.lastName = d.meta.Name
 		}
-		if d.meta.Part > 0 {
+		d.part = d.meta.Part > 0
+		if !d.part && d.prevCRLF { // a =ypart line counts without part= too
+			if d.part, err = d.nextIs("=ypart "); err != nil {
+				return err
+			}
+		}
+		if d.part {
 			part, lf, dot, long, err := d.readLine(false)
 			if err != nil && err != io.EOF {
 				return err
@@ -285,6 +295,22 @@ func (d *Reader) readHeader() error {
 	}
 }
 
+// nextIs reports whether the input goes on with s. It looks at one more byte
+// only while the bytes before it match, so it never waits for bytes that a
+// short article does not send. The end of the input is not an error here.
+func (d *Reader) nextIs(s string) (bool, error) {
+	for i := range len(s) {
+		b, err := d.r.Peek(i + 1)
+		if err == io.EOF {
+			return false, nil
+		}
+		if err != nil || b[i] != s[i] {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // finish parses the =yend line, checks size and CRC and reads through the
 // closing "." line.
 func (d *Reader) finish() error {
@@ -303,7 +329,7 @@ func (d *Reader) finish() error {
 	if long {
 		err = errLong("=yend")
 	} else {
-		endSize, err = d.meta.parseEnd(rest) // also refuses another =y line in the data
+		endSize, err = d.meta.parseEnd(rest, d.part) // also refuses another =y line in the data
 	}
 	if err == nil {
 		err = d.meta.check(d.n, d.crc, endSize)
@@ -520,16 +546,23 @@ func isEnd(rest []byte) bool {
 }
 
 // parseEnd reads an =yend line (without its "=y"). A size= or crc32=/pcrc32=
-// that is given must be valid; endSize is -1 when size= is not given.
-func (m *Meta) parseEnd(rest []byte) (endSize int64, err error) {
+// that is given must be valid; endSize is -1 when size= is not given. part is
+// whether there was a =ypart line: the CRC is then pcrc32=, and crc32= (the
+// whole file's) is not read, with one exception below.
+func (m *Meta) parseEnd(rest []byte, part bool) (endSize int64, err error) {
 	rest = bytes.TrimRight(rest, "\r")
 	if !isEnd(rest) {
 		// another =y line inside the data (=ypart repeated?): not supported
 		return 0, fmt.Errorf("yencsimd: unexpected line %q", "=y"+string(truncate(rest)))
 	}
 	key := "crc32"
-	if m.Part > 0 {
+	if part {
 		key = "pcrc32"
+		// A =ypart line without part= may be a whole file posted that way,
+		// with crc32= only: the file's CRC is then the CRC of this data.
+		if _, has := field(rest, key); !has && m.Part == 0 && m.Begin == 1 && m.End == m.Size {
+			key = "crc32"
+		}
 	}
 	if v, ok := field(rest, key); ok {
 		// hex digits, upper or lower case, maybe fewer than 8; a "0x" in
@@ -556,10 +589,7 @@ func (m *Meta) parseEnd(rest []byte) (endSize int64, err error) {
 
 // check compares the decoded size n and CRC with the header and trailer.
 func (m *Meta) check(n int64, crc uint32, endSize int64) error {
-	want := m.Size
-	if m.Part > 0 {
-		want = m.End - m.Begin + 1
-	}
+	want := m.End - m.Begin + 1 // Size without =ypart
 	if n != want || endSize >= 0 && endSize != n {
 		return fmt.Errorf("%w: decoded %d bytes, header says %d, trailer %d", ErrSize, n, want, endSize)
 	}
@@ -633,6 +663,7 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 		none = []byte{}
 	}
 	var m Meta
+	var isPart bool // there is a =ypart line
 	rest := article
 	prevCRLF := true
 	for {
@@ -658,7 +689,9 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 		if err := m.parseBegin(line, ""); err != nil {
 			return none, m, err
 		}
-		if m.Part > 0 {
+		// a =ypart line counts without part= too
+		isPart = m.Part > 0 || prevCRLF && bytes.HasPrefix(rest, []byte("=ypart "))
+		if isPart {
 			part, more, lf, crlf := cutLine(rest)
 			dot := prevCRLF && crlf && bytes.Equal(part, []byte("."))
 			prevCRLF = crlf
@@ -697,7 +730,7 @@ func DecodeInto(dst, article []byte) ([]byte, Meta, error) {
 	if len(line) > maxControlLine {
 		return data, m, errLong("=yend")
 	}
-	endSize, err := m.parseEnd(line)
+	endSize, err := m.parseEnd(line, isPart)
 	if err != nil {
 		return data, m, err
 	}
