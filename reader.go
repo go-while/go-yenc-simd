@@ -43,8 +43,8 @@ type Meta struct {
 	End   int64  // last byte of this part, inclusive (=ypart end=); Size without =ypart
 
 	// CRC32 is what the trailer gives for this data: crc32=, or pcrc32= when
-	// there is a =ypart line (there crc32= only if =ybegin has no part=, the
-	// =ypart line spans the whole file and pcrc32= is missing).
+	// there is a =ypart line (there crc32= only if the =ypart line spans the
+	// whole file and pcrc32= is missing).
 	CRC32  uint32
 	HasCRC bool // whether the trailer had one; without it the CRC isn't checked
 }
@@ -558,9 +558,9 @@ func (m *Meta) parseEnd(rest []byte, part bool) (endSize int64, err error) {
 	key := "crc32"
 	if part {
 		key = "pcrc32"
-		// A =ypart line without part= may be a whole file posted that way,
-		// with crc32= only: the file's CRC is then the CRC of this data.
-		if _, has := field(rest, key); !has && m.Part == 0 && m.Begin == 1 && m.End == m.Size {
+		// A part that is the whole file may have crc32= only: the file's CRC
+		// is then the CRC of this data.
+		if _, has := field(rest, key); !has && m.Begin == 1 && m.End == m.Size {
 			key = "crc32"
 		}
 	}

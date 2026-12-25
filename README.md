@@ -137,8 +137,9 @@ the same holds for `d.Meta()` once `Read` has returned `io.EOF`.
 `meta.Name` is the poster's text too, with the spaces around it cut. It may
 hold path separators, `..` or control bytes: do not open it as a path as it is.
 
-For a part, the CRC checked is the `pcrc32=` of that part. (One odd form
-without it has its `crc32=` checked: see the end of the next section.)
+For a part, the CRC checked is the `pcrc32=` of that part. If a part is the
+whole file (`begin=1`, `end=` the `size=`) and has no `pcrc32=`, its `crc32=`
+is checked: there it is the CRC of the same bytes.
 
 ## Header values
 
@@ -151,8 +152,9 @@ give wrong data, a wrong place in the file, or no CRC check:
   `begin=`-1 (`end=` = `begin=`-1 is an empty part, as for a 0-byte file), or
   `end=` beyond the `=ybegin` `size=` (an encoder that puts the part's size
   there instead of the file's);
-- a `crc32=` (`pcrc32=` on a part) that is empty, not hex or beyond 32
-  bits, and a `=yend` `size=` that is not a number of 0 or more;
+- a CRC to check (`crc32=`, or the one of a part, see above) that is empty,
+  not hex or beyond 32 bits, and a `=yend` `size=` that is not a number of 0
+  or more;
 - `size=` only after `name=`: `name=` comes last and runs to the end of the
   line, so keys after it are part of the name;
 - another line where a post with `part=` needs its `=ypart` line (a `.` line
@@ -185,9 +187,7 @@ leading zeros or with `0x`, `part=` without `total=`, an invalid `total=`
 (ignored), a missing `crc32=`/`pcrc32=` (the CRC is then not checked), and a
 `=ypart` line right after a `=ybegin` line (ending in CR LF) without `part=`,
 or with `part=` after `name=`: a part with `Begin` and `End`, but `Part` 0
-(v0.2.0 gave a plain error for both). If such a part is the whole file
-(`begin=1`, `end=` the `size=`) and has no `pcrc32=`, its `crc32=` is
-checked: there it is the CRC of the same bytes.
+(v0.2.0 gave a plain error for both).
 
 ## Build with SIMD
 

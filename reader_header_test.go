@@ -217,13 +217,16 @@ func TestYpartWithoutPart(t *testing.T) {
 	}
 }
 
-// TestYpartWholeFile checks the CRC of a =ypart line without part= that spans
-// the whole file: pcrc32= if the trailer has it, else crc32=, which is then
-// the CRC of the same bytes. With part= it is pcrc32= only, as for every part.
+// TestYpartWholeFile checks the CRC of a part that is the whole file, with
+// part= and without: pcrc32= if the trailer has it, else crc32=, which is then
+// the CRC of the same bytes. For any other part it is pcrc32= only.
 func TestYpartWholeFile(t *testing.T) {
 	file := randomData(17, 3000)
 	sum := crc32.ChecksumIEEE(file)
 	whole := "=ybegin line=128 size=3000 name=w.bin\r\n=ypart begin=1 end=3000\r\n" + yencLines(file) + "=yend size=3000"
+	part1 := strings.Replace(whole, "=ybegin ", "=ybegin part=1 total=1 ", 1)
+	first := strings.Replace(strings.Replace(whole, "=ybegin ", "=ybegin part=1 total=2 ", 1), " size=3000 name", " size=6000 name", 1)
+	last := strings.Replace(strings.Replace(first, "part=1", "part=2", 1), "begin=1 end=3000", "begin=3001 end=6000", 1)
 	for _, c := range []struct {
 		name, article string
 		want          error
@@ -234,7 +237,11 @@ func TestYpartWholeFile(t *testing.T) {
 		{"pcrc32= and a wrong crc32=", whole + fmt.Sprintf(" pcrc32=%08x crc32=00000000", sum), nil, true},
 		{"wrong pcrc32= and crc32=", whole + fmt.Sprintf(" pcrc32=00000000 crc32=%08x", sum), ErrCRC, true},
 		{"no CRC", whole, nil, false},
-		{"with part=, a wrong crc32= only", strings.Replace(whole, "=ybegin ", "=ybegin part=1 total=1 ", 1) + " crc32=00000000", nil, false},
+		{"with part=, crc32= only", part1 + fmt.Sprintf(" crc32=%08x", sum), nil, true},
+		{"with part=, a wrong crc32= only", part1 + " crc32=00000000", ErrCRC, true},
+		{"with part=, pcrc32= and a wrong crc32=", part1 + fmt.Sprintf(" pcrc32=%08x crc32=00000000", sum), nil, true},
+		{"part 1 of 2, crc32= of the file only", first + " crc32=00000000", nil, false},
+		{"part 2 of 2, crc32= of the file only", last + " crc32=00000000", nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			article := c.article + "\r\n.\r\n"
