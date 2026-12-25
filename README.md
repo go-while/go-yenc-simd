@@ -134,6 +134,9 @@ part only when `err == nil` (then `len(data)` is `End-Begin+1`), and before
 your own, as above, and refuse the part if it is beyond it. With `Reader`,
 the same holds for `d.Meta()` once `Read` has returned `io.EOF`.
 
+`meta.Name` is the poster's text too, with the spaces around it cut. It may
+hold path separators, `..` or control bytes: do not open it as a path as it is.
+
 For a part, the CRC checked is the `pcrc32=` of that part.
 
 ## Header values

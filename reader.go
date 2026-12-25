@@ -35,7 +35,7 @@ var (
 // Name, Size, Part, Total, Begin and End are set once Read returned the first
 // data (or an error); CRC32 and HasCRC once Read returned io.EOF.
 type Meta struct {
-	Name  string // file name (=ybegin name=)
+	Name  string // file name (=ybegin name=) without the spaces around it; not a safe path as it is
 	Size  int64  // size of the whole file (=ybegin size=)
 	Part  int    // part number (=ybegin part=), 0 for a single-part post
 	Total int    // number of parts (=ybegin total=), 0 if not given
@@ -462,11 +462,11 @@ func cutLine(b []byte) (line, rest []byte, lf, crlf bool) {
 
 // parseBegin reads an =ybegin line. name= comes last and runs to the end of
 // the line (it may hold spaces and "part=" etc.), so the other keys are looked
-// up only before it.
+// up only before it. Spaces around the name are cut, as the yEnc draft says.
 func (m *Meta) parseBegin(line []byte, lastName string) error {
 	line = bytes.TrimRight(line, "\r") // CR CR LF line ends: no CR in name= or a value
 	if i := bytes.Index(line, []byte(" name=")); i >= 0 {
-		name := line[i+len(" name="):]
+		name := bytes.Trim(line[i+len(" name="):], " ")
 		if string(name) == lastName {
 			m.Name = lastName
 		} else {
