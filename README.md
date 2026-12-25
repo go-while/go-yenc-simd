@@ -312,11 +312,14 @@ GOEXPERIMENT=simd go test -run '^$' -bench . -benchtime 1s
   up to 4 of `=`, `\r`, `\n`, `.`, `y` and a plain byte, and the end
   sequences `\r\n.\r\n` and `\r\n.=y`, at every offset from 0 to 140, so
   across every vector boundary; fuzzing), encode/decode round trips, and
-  `Reader` on whole and byte-by-byte input. On Linux a test puts
-  the input and the output right against pages that cannot be read or
-  written, so that a vector load or store outside its slice is a fault. On
-  amd64 a test reads the machine code and checks that each kernel uses only
-  instructions its CPU check guarantees (an AVX2 instruction in the AVX
+  `Reader` on whole and byte-by-byte input. Each vector loop is also called
+  by itself on valid data and must decode it as far as its bounds reach: a
+  loop that stops early and leaves its work to the state machine gives the
+  same results, only slower, and no other test would notice. On Linux a
+  test puts the input and the output right against pages that cannot be read
+  or written, so that a vector load or store outside its slice is a fault.
+  On amd64 a test reads the machine code and checks that each kernel uses
+  only instructions its CPU check guarantees (an AVX2 instruction in the AVX
   kernel would crash Sandy Bridge).
 - End to end, in the module `e2e` (so the library keeps no dependencies):
   posts from [nntp-testkit](https://github.com/go-while/nntp-testkit)'s fake
