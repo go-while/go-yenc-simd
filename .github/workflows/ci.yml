@@ -42,11 +42,15 @@ jobs:
           GOEXPERIMENT: simd
           GOAMD64: v3
         run: go test ./...
-      # Fuzzing and -race (which turns on checkptr, the check of the vector
-      # loops' unsafe pointer arithmetic) on arm64 (NEON) and x86 Linux (every
-      # kernel the runner's CPU has: GitHub's x86 runners vary, some with
-      # AVX-512 VBMI2, some with AVX2 only, so the AVX-512 kernel is also run
-      # on our own test hosts); not on Windows, where -race needs cgo and gcc.
+      # Fuzzing and -race on arm64 (NEON) and x86 Linux (every kernel the
+      # runner's CPU has: GitHub's x86 runners vary, some with AVX-512 VBMI2,
+      # some with AVX2 only, so the AVX-512 kernel is also run on our own test
+      # hosts); not on Windows, where -race needs cgo and gcc. -race turns on
+      # checkptr: it checks that unsafe.Add does not leave its heap object for
+      # another one, and that a word load of the scalar path does not straddle
+      # two. It does not check the vector loads and stores, which go through
+      # pointers to byte arrays: TestGuardPages (guard_linux_test.go) does, on
+      # the Linux runners, amd64 and arm64.
       - name: Fuzz the vector paths, GOEXPERIMENT=simd
         if: runner.arch == 'ARM64' || (runner.arch == 'X64' && runner.os == 'Linux')
         env:
