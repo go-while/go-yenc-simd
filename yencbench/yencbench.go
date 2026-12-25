@@ -40,7 +40,8 @@ type Result struct {
 var Inputs = []string{"random128", "plain", "escapes", "article"}
 
 // Measure runs the benchmark and returns a result per kernel and input, in
-// Inputs order. The kernel in use is restored afterwards.
+// Inputs order. It switches kernels with yencsimd.SetKernel, so call it only
+// while nothing else is decoding; the kernel in use is restored afterwards.
 func Measure(o Options) ([]Result, error) {
 	if o.Time <= 0 {
 		o.Time = time.Second
@@ -118,7 +119,8 @@ func Measure(o Options) ([]Result, error) {
 }
 
 // Run measures and prints a table: inputs as rows, kernels as columns. It
-// writes the table to w in one Write and returns its error.
+// writes the table to w in one Write and returns its error. Like Measure,
+// call it only while nothing else is decoding.
 func Run(w io.Writer, o Options) error {
 	results, err := Measure(o)
 	if err != nil {

@@ -13,8 +13,8 @@ import (
 // a crc32= in the =yend line, so Decode and Reader check the CRC as they would
 // for a real post. benchCRC is that CRC.
 var benchArticle, benchCRC = func() ([]byte, uint32) {
-	// decodeScalar: the vector kernels' tables are filled by init(), which
-	// runs after the package-level variables
+	// decodeScalar needs none of the vector kernels' tables, which are filled
+	// on their first use (packOnce.Do(fillPack) on amd64)
 	dst := make([]byte, len(benchBody))
 	st := StateCRLF
 	nd, _, _ := decodeScalar(dst, benchBody, &st)

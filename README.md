@@ -196,16 +196,18 @@ only slower. `yencsimd.Kernel()` tells you which path runs.
 
 ## Low level: DecodeIncremental
 
-`Reader` is built on `DecodeIncremental`, a drop-in for rapidyenc's
-`rapidyenc_decode_incremental`. Use it if you parse the `=y` lines yourself
-or feed data in your own chunks:
+`Reader` is built on `DecodeIncremental`, which has the states and end markers
+of rapidyenc's `rapidyenc_decode_incremental`, but its `dst` and `src` must not
+overlap. Use it if you parse the `=y` lines yourself or feed data in your own
+chunks:
 
 ```go
 st := yencsimd.StateCRLF                 // the data starts at a line start
 dst := make([]byte, len(chunk))          // output is never longer than input
 n, used, end, err := yencsimd.DecodeIncremental(dst, chunk, &st)
 // dst[:n]: decoded data; chunk[:used] was consumed
-// end == EndControl: "=y" reached; chunk[used-2:] starts the =yend line
+// end == EndControl: "=y" reached; the =yend line starts at chunk[used-2], or,
+//                    when used is 1, with the "=" that ended the chunk before
 // end == EndArticle: "\r\n.\r\n" reached (the article ended without =yend)
 // end == EndNone:    all of chunk decoded; pass the rest with the same st
 ```
@@ -215,7 +217,7 @@ dot-stuffed. It does not check the CRC.
 
 ## Speed
 
-750 KB article, median of 3 pinned runs of `go test -bench .`, in MB/s of
+750 KB article, median of 3 pinned runs of `go test -bench .`, in GB/s of
 input. rapidyenc is the C reference (animetosho/rapidyenc, gcc 14, same input,
 same core).
 
@@ -305,8 +307,9 @@ GOEXPERIMENT=simd go test -run '^$' -bench . -benchtime 1s
 - End to end, in the module `e2e` (so the library keeps no dependencies):
   posts from [nntp-testkit](https://github.com/go-while/nntp-testkit)'s fake
   NNTP server, fetched over TCP with `BODY` and decoded by `Reader` as shown
-  above, for every kernel. They cover four kinds of data, both ways encoders
-  treat `.`, tab and space at line edges, lines of 64 to 997 characters,
+  above, for every kernel (for one only where they are sent a byte at a
+  time). They cover four kinds of data, both ways encoders treat `.`, tab
+  and space at line edges, lines of 64 to 997 characters,
   0 bytes to 750 KB, multi-part posts, broken posts (each gives its error and
   the connection stays usable), posts cut off mid-body or sent a byte or a
   line at a time, and 8 connections at once. nntp-testkit's corpus of odd and

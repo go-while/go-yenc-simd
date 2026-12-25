@@ -13,11 +13,11 @@
 // Both expect the article as the server sends it: CRLF lines, dot-stuffed,
 // ending with a "." line.
 //
-// DecodeIncremental is the low-level step underneath, a drop-in for
-// rapidyenc's rapidyenc_decode_incremental: it decodes the yEnc data in chunks
-// of any size, undoes the dot-stuffing and stops at "=y" (the =yend line) or
-// at the end of the article. Parsing the =y lines and the CRC are then up to
-// the caller.
+// DecodeIncremental is the low-level step underneath, with the states and end
+// markers of rapidyenc's rapidyenc_decode_incremental (but dst and src must
+// not overlap): it decodes the yEnc data in chunks of any size, undoes the
+// dot-stuffing and stops at "=y" (the =yend line) or at the end of the
+// article. Parsing the =y lines and the CRC are then up to the caller.
 //
 // The byte-wise decoder is a small state machine that matches rapidyenc's
 // scalar reference (decoder.cc, do_decode_end_scalar<isRaw=true>) state for

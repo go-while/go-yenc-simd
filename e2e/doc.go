@@ -7,7 +7,8 @@
 //   - broken posts, after which the connection must still work
 //   - posts cut off mid-body, posts written a byte or a line at a time, and parallel connections
 //
-// Every test runs for each kernel the CPU has. A last test decodes the encoder's posts with
+// Every test of Reader runs for each kernel the CPU has, except TestSlow's byte-at-a-time
+// case. A last test decodes the encoder's posts with
 // rapidyenc (its C library with cgo), so the encoder and Reader cannot share a mistake unseen.
 //
 // It is a module of its own so that the library keeps no dependencies:

@@ -47,12 +47,16 @@ func decode(dst, src []byte, state *State) (int, int, End) {
 	return decodeScalar(dst, src, state)
 }
 
-// decodeNEON is the state machine with NEON loops, as decodeSIMD is on amd64
-// (the rules are the same, see there): once in StateNone it decodes 64 bytes
-// per step (steps64), and 16 (steps16) near the end of src and for a step
-// that steps64 leaves to it. A vector with a bad byte ends the loops; the
-// state machine takes it from there, one byte at a time. The last bytes, too
-// few for a vector, go through decodePlain, the word loop of the scalar path.
+// decodeNEON is the state machine with NEON loops, as decodeSIMD is on amd64:
+// once in StateNone it decodes 64 bytes per step (steps64), and 16 (steps16)
+// near the end of src and for a step that steps64 leaves to it. A vector with
+// a bad byte (see steps16) ends the loops; the state machine takes it from
+// there, one byte at a time. The last bytes, too few for a vector, go through
+// decodePlain, the word loop of the scalar path.
+//
+// The loops take the bytes before i to mean what they say: a '=' escapes
+// src[i] and "\r\n" starts a line. decodeNEON enters them in StateNone with
+// i >= 2 and src[i-1] != '=' (in StateNone, such a '=' is an escaped one).
 //
 // The design follows rapidyenc's NEON decoder (animetosho/rapidyenc) and its
 // archsimd port in mnightingale/rapidyenc, both on GitHub: 64 bytes as four
@@ -72,7 +76,7 @@ func decodeNEON(dst, src []byte, state *State) (int, int, End) {
 			}
 		} else if st == StateNone && i >= 2 && src[i-1] != '=' {
 			// the vector loops need the bytes before i to mean what they say
-			// (see decodeSIMD)
+			// (see above)
 			start := i
 			for {
 				p, i = steps64(dst, src, p, i)
@@ -181,7 +185,7 @@ func nonzero(x archsimd.Uint8x16) bool {
 // steps64 decodes 64 bytes per step from src[i] while 65 bytes are left. It
 // stops at a step with anything but plain bytes, escapes ("=" + byte) and
 // line breaks that need no more than dropping: steps16 decodes that one.
-// The caller guarantees the state machine invariant at i (see decodeSIMD);
+// The caller guarantees the state machine invariant at i (see decodeNEON);
 // the bytes before i may be a '=' or "\r\n" (where steps16 stopped).
 //
 // A step is four 16-byte vectors. If none has a '=', '\r' or '\n' and the
@@ -190,7 +194,7 @@ func nonzero(x archsimd.Uint8x16) bool {
 // 42+64 and the others 42, and a TBL from neonPack packs each vector. That
 // is all unless a '=' or '\n' comes before a '=', '.', '\r' or '\n': a line
 // can start with a stuffed dot or an end sequence, "==", an escaped \r or \n
-// are bad bytes (see decodeSIMD), and "=.", "\n\r", "\n\n" do not occur in
+// are bad bytes (see steps16), and "=.", "\n\r", "\n\n" do not occur in
 // yEnc data. steps64 leaves such a step to steps16, which has all the rules.
 //
 // Bounds (unchecked; i+65 <= len(src) <= len(dst), p <= i, i >= 2): the
