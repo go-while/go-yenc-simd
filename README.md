@@ -147,8 +147,8 @@ give wrong data, a wrong place in the file, or no CRC check:
   `begin=`-1 (`end=` = `begin=`-1 is an empty part, as for a 0-byte file), or
   `end=` beyond the `=ybegin` `size=` (an encoder that puts the part's size
   there instead of the file's);
-- a `crc32=` (`pcrc32=` on a part) that is empty or not hex, and a `=yend`
-  `size=` that is not a number of 0 or more;
+- a `crc32=` (`pcrc32=` on a part) that is empty, not hex or beyond 32
+  bits, and a `=yend` `size=` that is not a number of 0 or more;
 - `size=` only after `name=`: `name=` comes last and runs to the end of the
   line, so keys after it are part of the name;
 - another line where a multi-part post needs its `=ypart` line (a `.` line
@@ -164,7 +164,10 @@ otherwise decode without a CRC check). A line counts as `=ybegin` from
 input that ends after a whole `=yend` line, without the `.` line, still
 decodes. Only one line end is removed when looking for the `.` line, so `.`
 followed by CR CR LF is not the end of the article; in the `=y` lines extra
-CRs before the LF are ignored (they still count toward the 64 KiB).
+CRs before the LF are ignored (they still count toward the 64 KiB). After a
+`=ybegin` or `=ypart` line that ends in a bare LF the data is not at a line
+start: a `=yend`, a stuffed dot or the `.` line right after it is not
+recognized.
 
 Up to v0.1.2 some of these decoded: `begin=0`, an `end=` beyond `size=`, a
 bad CRC value (the CRC was then not checked), `size=` after `name=`, and a
