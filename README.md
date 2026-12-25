@@ -298,9 +298,10 @@ GOEXPERIMENT=simd go test -run '^$' -bench . -benchtime 1s
   (`==`, escaped line breaks, the end markers) go through the state machine.
 - Tests: 504 golden outputs from rapidyenc's C decoder on every vector path,
   each vector path against the state machine (random inputs; every string of
-  up to 4 of `=`, `\r`, `\n`, `.`, `y` and a plain byte, at every offset from
-  0 to 140, so across every vector boundary; fuzzing), encode/decode round
-  trips, and `Reader` on whole and byte-by-byte input. On Linux a test puts
+  up to 4 of `=`, `\r`, `\n`, `.`, `y` and a plain byte, and the end
+  sequences `\r\n.\r\n` and `\r\n.=y`, at every offset from 0 to 140, so
+  across every vector boundary; fuzzing), encode/decode round trips, and
+  `Reader` on whole and byte-by-byte input. On Linux a test puts
   the input and the output right against pages that cannot be read or
   written, so that a vector load or store outside its slice is a fault. On
   amd64 a test reads the machine code and checks that each kernel uses only

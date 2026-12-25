@@ -3,6 +3,7 @@ package yencsimd
 import (
 	"bytes"
 	"math/rand/v2"
+	"strings"
 	"testing"
 )
 
@@ -85,10 +86,28 @@ func TestVectorPathsMatchStateMachine(t *testing.T) {
 	}
 }
 
+// Long runs of plain bytes, then an escape or a stuffed dot at a step edge of
+// NEON's steps64, after the point where it starts to try its fast path for
+// steps with nothing to drop (TestBoundaries' inputs are too short for it).
+func TestVectorPathsAfterLongPlainRuns(t *testing.T) {
+	for _, src := range []string{
+		strings.Repeat("A", 577) + "=}" + strings.Repeat("A", 200),
+		strings.Repeat("A", 576) + "\r\n..B" + strings.Repeat("A", 200),
+	} {
+		for _, k := range kernels() {
+			compareWithScalar(t, k, []byte(src), StateCRLF)
+		}
+	}
+}
+
 func FuzzVectorPathsMatchStateMachine(f *testing.F) {
 	f.Add([]byte("abc\r\n..def\r\n=yend"), uint8(0))
 	f.Add([]byte("=\r\n.\r\n"), uint8(1))
 	f.Add([]byte("\r\n.=yx"), uint8(4))
+	// long enough for every vector loop: an escape, a line break and a
+	// stuffed dot among plain bytes
+	plain := strings.Repeat("a", 80)
+	f.Add([]byte(plain+"=}"+plain+"\r\n..b"+plain), uint8(0))
 	f.Fuzz(func(t *testing.T, src []byte, st uint8) {
 		for _, k := range kernels() {
 			compareWithScalar(t, k, src, State(st%7))

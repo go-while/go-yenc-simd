@@ -2,12 +2,12 @@ package yencsimd
 
 import "testing"
 
-// TestBoundaries puts every string of up to 4 of the bytes that matter at
-// every offset of plain data, with tails of several lengths, so each one
-// straddles every vector block edge and every loop entry and exit condition,
-// and compares each kernel with the state machine. Bugs of this class (a
-// "\r\n." or an escape split by a block edge) were found in other ports of
-// rapidyenc's kernels.
+// TestBoundaries puts every string of up to 4 of the bytes that matter, and
+// the two end sequences of 5, at every offset of plain data, with tails of
+// several lengths, so each one straddles every vector block edge and every
+// loop entry and exit condition, and compares each kernel with the state
+// machine. Bugs of this class (a "\r\n." or an escape split by a block edge)
+// were found in other ports of rapidyenc's kernels.
 func TestBoundaries(t *testing.T) {
 	var pats [][]byte
 	var gen func(p []byte)
@@ -22,6 +22,7 @@ func TestBoundaries(t *testing.T) {
 		}
 	}
 	gen(nil)
+	pats = append(pats, []byte("\r\n.\r\n"), []byte("\r\n.=y"))
 	plain := make([]byte, 300)
 	for i := range plain {
 		plain[i] = 'A' + byte(i%26)
